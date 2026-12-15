@@ -61,8 +61,15 @@ Neither replay nor offline wrist-centering supplies camera calibration,
 whole-body fusion, hand association or a timestamped streaming measurement.
 
 ```bash
-PYTHONPATH=. python tools/verify_onlinehmr_replay.py --source "$ONLINEHMR" --smpl "$NEUTRAL_SMPL" --predictions emdb2_results --checkpoint-sha256 d9563edf77fca87172d3d5f3a854fc58e4ea90eb254209a63fd283fabc805b8a
+PYTHONPATH=. python tools/verify_onlinehmr_replay.py --source "$ONLINEHMR" --smpl "$NEUTRAL_SMPL" --predictions emdb2_results --checkpoint-sha256 c8d82aeb99cd8732eb0a10506ac6965b37696af78ab3eca5a7701b0b5f4072aa
 ```
+
+The checkpoint argument identifies the current reference release for the
+Motius record. It does not establish the archive's producing checkpoint.
+Rank the replay only as published predictions, identified by the
+[EMDB-2 archive](https://drive.google.com/file/d/1XIoaUSTK_3QYgJuZXph_xIdrUxtii17n/view)
+with SHA-256 `f43d26c6558619eaae4410b6792c16020bcbec7d93763953a9a25e0b20c258e7`.
+The [camera regression path](onlinehmr-reproduction.md) has its own tests.
 
 Pass a relative predictions directory containing human/ and camera/. The
 reference oracle verifies source hashes before executing the original

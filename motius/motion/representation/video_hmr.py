@@ -122,7 +122,8 @@ def decode_onlinehmr_emdb2(human_path, camera_path, smpl, *, checkpoint_sha256, 
     transform[:, :3, :3], transform[:, :3, 3] = rot.numpy(), trans.numpy()
     return _result("OnlineHMR", ONLINE_REV, checkpoint_sha256, 30., track, ONLINE_CAMERA,
                    {"camera_sha256": _hash(camera_path), "human_sha256": _hash(human_path),
-                    "protocol": "official EMDB-2 replay", "first_frame_available": False,
+                    "protocol": "official EMDB-2 replay",
+                    "checkpoint_role": "reference release only, archive producer unknown", "first_frame_available": False,
                     "camera_scale": scale, "root_filter_sigma": 3, "shape": "sequence_mean"},
                    transform)
 

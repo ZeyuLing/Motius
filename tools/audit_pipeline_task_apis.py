@@ -22,6 +22,7 @@ from tools.hf_checkpoint_specs import CHECKPOINT_SPECS
 NON_HF_PIPELINE_TASKS = {
     "motius.pipelines.hamer.HamerPipeline": ("monocular_motion_capture",),
     "motius.pipelines.hawor.HaworPipeline": ("monocular_motion_capture",),
+    "motius.pipelines.onlinehmr.OnlineHMRPipeline": ("monocular_motion_capture",),
     "motius.pipelines.wilor.WilorPipeline": ("monocular_motion_capture",),
     "motius.pipelines.haptic.HapticPipeline": ("monocular_motion_capture",),
     "motius.pipelines.wham.WHAMPipeline": ("monocular_motion_capture",),
