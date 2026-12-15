@@ -30,6 +30,7 @@ PIPELINE_CLASS_PATHS = {
     "HamerPipeline": "motius.pipelines.hamer.HamerPipeline",
     "HaworPipeline": "motius.pipelines.hawor.HaworPipeline",
     "OnlineHMRPipeline": "motius.pipelines.onlinehmr.OnlineHMRPipeline",
+    "TramPipeline": "motius.pipelines.tram.TramPipeline",
     "WilorPipeline": "motius.pipelines.wilor.WilorPipeline",
     "HapticPipeline": "motius.pipelines.haptic.HapticPipeline",
     "WHAMPipeline": "motius.pipelines.wham.WHAMPipeline",
