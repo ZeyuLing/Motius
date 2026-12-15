@@ -27,6 +27,8 @@ PIPELINE_CLASS_PATHS = {
     "GemXPipeline": "motius.pipelines.gem_x.GemXPipeline",
     "GenTrackPipeline": "motius.pipelines.gentrack.GenTrackPipeline",
     "MorphMimicPipeline": "motius.pipelines.morphmimic.MorphMimicPipeline",
+    "HamerPipeline": "motius.pipelines.hamer.HamerPipeline",
+    "WilorPipeline": "motius.pipelines.wilor.WilorPipeline",
     "HapticPipeline": "motius.pipelines.haptic.HapticPipeline",
     "WHAMPipeline": "motius.pipelines.wham.WHAMPipeline",
     "GVHMRPipeline": "motius.pipelines.gvhmr.GVHMRPipeline",
