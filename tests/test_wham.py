@@ -96,3 +96,22 @@ def test_wham_vit_checkpoint():
     assert out.keys() == ref.keys()
     for key in out:
         torch.testing.assert_close(out[key], ref[key], atol=0, rtol=0, msg=key)
+
+
+
+def test_paired_flip():
+    from motius.pipelines.wham.pipeline import average_flipped
+
+    eye = torch.eye(3)[:2].reshape(6)
+    pose = eye.repeat(1, 4, 24)
+    normal = dict(pose=pose, betas=torch.ones(1, 4, 10), contact=torch.zeros(1, 4, 4))
+    paired = dict(pose=pose.clone(), betas=-normal['betas'], contact=torch.arange(4.).expand(1, 4, 4))
+    combined = average_flipped(normal, paired)
+    torch.testing.assert_close(combined['pose'], pose)
+    assert combined['betas'].count_nonzero() == 0
+    torch.testing.assert_close(combined['contact'][0, 0], torch.tensor([1., 1.5, 0., .5]))
+    with pytest.raises(ValueError, match='align'):
+        average_flipped(normal, dict(paired, pose=pose[:, :-1]))
+    out = WHAMPipeline(WHAMBundle(**SMALL).eval())(**inputs(2, 5), smpl=Geometry(),
+                                                 flipped=inputs(2, 5))
+    assert torch.isfinite(out['trans_world']).all()

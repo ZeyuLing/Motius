@@ -54,6 +54,25 @@ def refine(model, pred, smpl, body, world, feet):
     return torch.cat((roots[:, :1], roots[:, 1:] + dr), 1), updated + dv
 
 
+def average_flipped(pred, mirror):
+    """Fuse paired SMPL pose, shape and contacts before trajectory refinement."""
+    if mirror['pose'].shape != pred['pose'].shape:
+        raise ValueError("Original and mirrored tracks must align")
+    order = [0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14, 13, 15,
+             17, 16, 19, 18, 21, 20, 23, 22]
+    normal = rotation(pred['pose'].reshape(-1, 24, 6))
+    reflected = rotation(mirror['pose'].reshape(-1, 24, 6))[:, order]
+    signs = normal.new_tensor([-1, 1, 1])
+    paired = reflected * signs * signs[:, None]
+    u, _, v = torch.svd((normal + paired) * .5)
+    blended = u @ v.mT
+    # For antipodal inputs, the nearest orthogonal matrix may be a reflection.
+    # Reconstructing from its first two rows restores a proper rotation.
+    return dict(pose=blended[..., :2, :].reshape_as(pred['pose']),
+                betas=(pred['betas'] + mirror['betas']) * .5,
+                contact=(pred['contact'] + mirror['contact'][..., [2, 3, 0, 1]]) * .5)
+
+
 @PIPELINES.register_module()
 class WHAMPipeline(BasePipeline):
     """Run WHAM on one or more synchronized source-format feature tracks."""
@@ -62,8 +81,12 @@ class WHAMPipeline(BasePipeline):
 
     @torch.inference_mode()
     def infer_features(self, x, inits, img_features, *, mask, init_root, cam_angvel, smpl,
-                       return_y_up=True, refine_traj=True, **geometry):
+                       return_y_up=True, refine_traj=True, flipped=None, **geometry):
         pred = forward_step(self.bundle, x, inits, img_features, mask, init_root, cam_angvel)
+        if flipped is not None:
+            mirrored = forward_step(self.bundle, flipped["x"], flipped["inits"], flipped["img_features"],
+                                    flipped["mask"], flipped["init_root"], flipped["cam_angvel"])
+            pred.update(average_flipped(pred, mirrored))
         body = smpl(pred["pose"], pred["betas"], cam=pred["cam"],
                     return_full_pose=True, **geometry)
         roots, velocity = pred["poses_root_r6d"], pred["vel_root"]

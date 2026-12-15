@@ -8,7 +8,7 @@ release or leaderboard entry based on numerical checks alone.
 
 | Method | API and input | Output and numerical check |
 |---|---|---|
-| [WHAM](https://github.com/yohanshin/WHAM/tree/2b54f7797391c94876848b905ed875b154c4a295) | `WHAMPipeline.infer_features` takes original 37-D keypoints, initial state, visibility mask, 1024-D ViT features, initial root, angular velocity and a compatible SMPL layer. Pass the checkpoint file and `bundle_kwargs={"checkpoint_sha256": digest}` to `from_pretrained`. | World and camera parameters, feet and mesh. Compare against the original network with a shared deterministic geometry substitute. Licensed SMPL, detector, SLAM and RGB preprocessing need a separate check. |
+| [WHAM](https://github.com/yohanshin/WHAM/tree/2b54f7797391c94876848b905ed875b154c4a295) | `WHAMPipeline.infer_features` takes original 37-D keypoints, initial state, visibility mask, 1024-D ViT features, initial root, angular velocity and a compatible SMPL layer. Pass the checkpoint file and `bundle_kwargs={"checkpoint_sha256": digest}` to `from_pretrained`. | World and camera parameters, feet and mesh. The source tests use a geometry substitute. A separate verifier supports licensed SMPL, mirrored feature tracks and trajectory refinement. Detector, SLAM and RGB preprocessing remain outside this check. |
 | [HaPTIC](https://github.com/JudyYe/haptic/tree/f9362c1bdf2c1ea2bfa695be2d4e6f362371e7df) | `HapticPipeline.from_pretrained(assets)` takes the extracted ViT-H and MANO state. Pass paired normalized hand and scene RGB crops [B,T,3,256,256] or their center 192 columns. | Offline bidirectional decoder. Canonical right-hand MANO matrices, shape, crop camera and depth. The optional MANO layer must use the release landmark map. CPU parity uses the same PyTorch SDPA in both implementations. |
 | [MorphMimic](https://github.com/lzyang2000/morphmimic) | `MorphMimicPipeline.from_pretrained(directory)` reads verified policy.onnx and g1_amber.json. Feed 930-D history and either the 670-D robot target or 2160-D human target with explicit point and frame masks. | Compare both normalized 29-D action branches to raw ONNX Runtime. This does not establish control stability, tracking accuracy, latency or contact quality. |
 
@@ -69,3 +69,37 @@ reference oracle verifies source hashes before executing the original
 prediction block. Frame zero is absent. Mean shape and two-sided root
 smoothing use future data. Agreement at 1e-5 m checks geometry before
 dataset-specific joint regression. It does not reproduce RGB inference.
+
+
+## WHAM feature-track verification
+
+The optional `flipped` mapping supplies an aligned second track with
+`x`, `inits`, `img_features`, `mask`, `init_root` and `cam_angvel`.
+The original window supplies the camera and trajectory context. Before
+the SMPL and trajectory passes, the pipeline swaps left and right indices,
+mirrors the rotations in X, projects the matrix mean back to rotations,
+and averages the shape and contact predictions. The branch consumes
+precomputed flipped features. Reversing image features along a tensor
+dimension would give a different input.
+
+Use a trusted checkout of the pinned WHAM release and licensed neutral SMPL
+geometry. For 3DPW, use its `3dpw_test_vit.pth` release with SHA-256
+`cccd6023e0dce846a8b9376445fd977fe2caa5868f841821a816a6cb4e37b17e`.
+Set Motius and the WHAM checkout on PYTHONPATH, then run from WHAM.
+
+```bash
+python "$MOTIUS/tools/verify_wham_features.py" --reference "$REFERENCE" --output "$REPORT"
+```
+
+Each reference pair `i.npz` and `i.json` uses the source dataset index.
+The NPZ contains `ids`, `poses_body`, `poses_root_world`, `trans_world`,
+`betas`, `poses_root_cam` and `trans_cam`. The JSON binds `name`, `output`
+(SHA-256 of the NPZ) and `prov` with `checkpoint` and `features` digests.
+
+In both paths, duplicate the first observation to fill the initialization
+slot and keep every original frame, zero the ground-truth camera, pose and
+shape arrays before input preparation, initialize the root from the observed
+image estimate, set camera angular velocity to zero, and run both normal
+and flipped features. The motion estimate is refined after averaging and
+uses Y up. These numerical comparisons measure the Motius network under
+the above input protocol. They do not measure RGB detection or SLAM.
