@@ -20,6 +20,9 @@ from tools.hf_checkpoint_specs import CHECKPOINT_SPECS
 # Public method Pipelines that intentionally cannot be distributed as Motius
 # Hugging Face artifacts are still part of the task-API contract.
 NON_HF_PIPELINE_TASKS = {
+    "motius.pipelines.haptic.HapticPipeline": ("monocular_motion_capture",),
+    "motius.pipelines.wham.WHAMPipeline": ("monocular_motion_capture",),
+    "motius.pipelines.morphmimic.MorphMimicPipeline": ("motion_tracking",),
     "motius.pipelines.gentrack.GenTrackPipeline": ("text_to_motion",),
     "motius.pipelines.mogendit.MoGenDiTPipeline": ("motion_repair",),
     "motius.pipelines.beyondmimic.BeyondMimicPipeline": (

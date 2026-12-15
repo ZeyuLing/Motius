@@ -14,8 +14,7 @@ license:
 - [SMPL](https://smpl.is.tue.mpg.de/)
 - [SMPL-X](https://smpl-x.is.tue.mpg.de/)
 
-RICH is not part of the first public snapshot. It will be added after a
-licensed local copy is available.
+See [RGB benchmarks](#rgb-benchmarks) below for additional licensed datasets and independent protocol manifests.
 
 Keep these datasets outside Git. Build relative-path-only manifests under
 `outputs/`:
@@ -130,3 +129,25 @@ The public leaderboard is verified-only. A row requires:
 
 Paper-only values and incomplete smoke tests may appear in model cards as audit
 targets, but never as ranked rows.
+
+
+## RGB benchmarks
+
+The [task registry](taxonomy.json) lists local settings under
+`benchmark_protocols`. Only settings with public result packs enter
+`benchmarks`. Every sample belongs to one protocol directory. An EMDB video
+can appear once in each of two different protocols. The [Dataset Hub](../datasets/README.md)
+links the upstream releases. No input bytes or ground truth are redistributed.
+
+| Benchmark | Population and score |
+| --- | --- |
+| 3DPW Test | All 37 person tracks, WHAM mask, 14-joint PA-MPJPE. Distinct from the released camera leaderboard. |
+| EMDB-1 | 17 flagged sequences, 24-joint PA-MPJPE. |
+| EMDB-2 | 25 flagged sequences, world motion. Three overlap EMDB-1. |
+| RICH | Index annotated test frames by their source IDs. The 191-view body protocol differs from the 185-sequence FlowHMR cohort. Articulated SMPL-X requires a separate manifest. |
+| ARCTIC | Separate validation subject s05 external views 1 through 8 from ego view 0. External RGB also supports whole-body and timing evaluations. |
+| MOYO | Validation views for mesh accuracy. Restrict hand metrics to the official with_hands release and audit training overlap. |
+| DexYCB | S0 test, every fifth sorted sequence per subject 03 through 10, all eight serials. |
+| HO3D | Use v3 evaluation.txt order and the official v3 evaluator. Never substitute a validation crop partition. |
+
+See [preparation and validation](../evaluation/monocular_benchmarks.md).

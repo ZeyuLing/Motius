@@ -35,6 +35,11 @@ requirements, including when a processed copy is hosted by Motius.
 | <a id="lafan1"></a> **LAFAN1** | [OpenTrack Unitree G1 retarget](https://huggingface.co/datasets/robfiras/loco-mujoco-datasets/tree/main/Lafan1/mocap/UnitreeG1) | [Official dataset](https://github.com/ubisoft/ubisoft-laforge-animation-dataset) | `data/LAFAN1` | MuJoCo Motion Tracking benchmark |
 | <a id="3dpw"></a> **3DPW** | Not redistributed by Motius | [Official registration and download](https://virtualhumans.mpi-inf.mpg.de/3DPW/) | `data/3DPW` | Monocular Motion Capture |
 | <a id="emdb"></a> **EMDB** | Not redistributed by Motius | [Official project](https://eth-ait.github.io/emdb/) · [Download](https://emdb.ait.ethz.ch/) | `data/EMDB` | Monocular Motion Capture protocol support |
+| <a id="rich"></a> **RICH** | Not redistributed by Motius | [Official access](https://rich.is.tue.mpg.de/) | `data/RICH` | [Monocular benchmarks](../tasks/monocular_motion_capture.md#rgb-benchmarks) |
+| <a id="arctic"></a> **ARCTIC** | Not redistributed by Motius | [Official access](https://arctic.is.tue.mpg.de/) | `data/ARCTIC` | [Monocular benchmarks](../tasks/monocular_motion_capture.md#rgb-benchmarks) |
+| <a id="moyo"></a> **MOYO** | Not redistributed by Motius | [Official access](https://moyo.is.tue.mpg.de/) | `data/MOYO` | [Monocular benchmarks](../tasks/monocular_motion_capture.md#rgb-benchmarks) |
+| <a id="dexycb"></a> **DexYCB** | Not redistributed by Motius | [Official access](https://dex-ycb.github.io/) | `data/DexYCB` | [Monocular benchmarks](../tasks/monocular_motion_capture.md#rgb-benchmarks) |
+| <a id="ho3d"></a> **HO3D** | Not redistributed by Motius | [Official access](https://github.com/shreyashampali/ho3d) | `data/HO3D` | [Monocular benchmarks](../tasks/monocular_motion_capture.md#rgb-benchmarks) |
 
 The machine-readable inventory is [`catalog.json`](catalog.json). Dataset names
 on the [Task Registry](../tasks/README.md) and

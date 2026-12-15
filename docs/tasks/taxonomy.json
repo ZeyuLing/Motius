@@ -273,5 +273,127 @@
       "artifact_root": "outputs/evaluation/motion_tracking/motion_tracking_isaaclab_g1/gentrack-fall-only-30fps-v020",
       "target": "https://huggingface.co/spaces/ZeyuLing/motion-tracking-isaaclab-leaderboard"
     }
+  ],
+  "benchmark_protocols": [
+    {
+      "id": "monocular_motion_capture_3dpw_test",
+      "label": "Monocular Motion Capture · 3DPW Test",
+      "task": "monocular_motion_capture",
+      "protocol_id": "wham_pa14_v1",
+      "dataset": "3dpw",
+      "split": "test",
+      "selection": "mask_wham",
+      "metrics": "pose14",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_3dpw_test/wham_pa14_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_emdb_1",
+      "label": "Monocular Motion Capture · EMDB-1",
+      "task": "monocular_motion_capture",
+      "protocol_id": "emdb1_pa24_v1",
+      "dataset": "emdb",
+      "split": "emdb1",
+      "selection": "good_frames_mask",
+      "metrics": "pose24",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_emdb_1/emdb1_pa24_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_emdb_2",
+      "label": "Monocular Motion Capture · EMDB-2",
+      "task": "monocular_motion_capture",
+      "protocol_id": "emdb2_world24_v1",
+      "dataset": "emdb",
+      "split": "emdb2",
+      "selection": "good_frames_mask",
+      "metrics": "world24",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_emdb_2/emdb2_world24_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_rich_test",
+      "label": "Monocular Motion Capture · RICH Test",
+      "task": "monocular_motion_capture",
+      "protocol_id": "rich_test_body191_v1",
+      "dataset": "rich",
+      "split": "test",
+      "selection": "frame_id",
+      "metrics": "pose24+world24",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_rich_test/rich_test_body191_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_rich_test",
+      "label": "Monocular Motion Capture · RICH Test",
+      "task": "monocular_motion_capture",
+      "protocol_id": "rich_test_smplx_v1",
+      "dataset": "rich",
+      "split": "test",
+      "selection": "frame_id",
+      "metrics": "whole_body",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_rich_test/rich_test_smplx_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_arctic_exo",
+      "label": "Monocular Motion Capture · ARCTIC External",
+      "task": "monocular_motion_capture",
+      "protocol_id": "arctic_val_exo_v1",
+      "dataset": "arctic",
+      "split": "val",
+      "selection": "external_views_1_8",
+      "metrics": "whole_body+hand",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_arctic_exo/arctic_val_exo_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_arctic_ego",
+      "label": "Monocular Motion Capture · ARCTIC Ego",
+      "task": "monocular_motion_capture",
+      "protocol_id": "arctic_val_ego_v1",
+      "dataset": "arctic",
+      "split": "val",
+      "selection": "ego_view_0",
+      "metrics": "hand",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_arctic_ego/arctic_val_ego_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_moyo_val",
+      "label": "Monocular Motion Capture · MOYO Validation",
+      "task": "monocular_motion_capture",
+      "protocol_id": "moyo_smplx_v1",
+      "dataset": "moyo",
+      "split": "val",
+      "selection": "with_hands_for_articulated_metrics",
+      "metrics": "whole_body",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_moyo_val/moyo_smplx_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_dexycb_s0",
+      "label": "Monocular Motion Capture · DexYCB S0 Test",
+      "task": "monocular_motion_capture",
+      "protocol_id": "dexycb_s0_test_v1",
+      "dataset": "dexycb",
+      "split": "s0_test",
+      "selection": "subjects_03_10_every_fifth_all_views",
+      "metrics": "hand",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_dexycb_s0/dexycb_s0_test_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    },
+    {
+      "id": "monocular_motion_capture_ho3d_v3",
+      "label": "Monocular Motion Capture · HO3D v3",
+      "task": "monocular_motion_capture",
+      "protocol_id": "ho3d_v3_evaluation_v1",
+      "dataset": "ho3d",
+      "split": "evaluation",
+      "selection": "evaluation_txt_order",
+      "metrics": "official_hand",
+      "artifact_root": "outputs/evaluation/monocular_motion_capture/monocular_motion_capture_ho3d_v3/ho3d_v3_evaluation_v1",
+      "target": "monocular_motion_capture.md#rgb-benchmarks"
+    }
   ]
 }

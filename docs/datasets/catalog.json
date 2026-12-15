@@ -300,6 +300,9 @@
           "kind": "upstream",
           "url": "https://virtualhumans.mpi-inf.mpg.de/3DPW/"
         }
+      ],
+      "benchmark_protocol_ids": [
+        "wham_pa14_v1"
       ]
     },
     {
@@ -322,6 +325,112 @@
           "kind": "upstream",
           "url": "https://emdb.ait.ethz.ch/"
         }
+      ],
+      "benchmark_protocol_ids": [
+        "emdb1_pa24_v1",
+        "emdb2_world24_v1"
+      ]
+    },
+    {
+      "id": "rich",
+      "name": "RICH",
+      "status": "upstream-license-bound",
+      "local_root": "data/RICH",
+      "tasks": [
+        "monocular_motion_capture"
+      ],
+      "benchmark_ids": [],
+      "access": [
+        {
+          "label": "Official dataset and access instructions",
+          "kind": "upstream",
+          "url": "https://rich.is.tue.mpg.de/"
+        }
+      ],
+      "benchmark_protocol_ids": [
+        "rich_test_body191_v1",
+        "rich_test_smplx_v1"
+      ]
+    },
+    {
+      "id": "arctic",
+      "name": "ARCTIC",
+      "status": "upstream-license-bound",
+      "local_root": "data/ARCTIC",
+      "tasks": [
+        "monocular_motion_capture"
+      ],
+      "benchmark_ids": [],
+      "access": [
+        {
+          "label": "Official dataset and access instructions",
+          "kind": "upstream",
+          "url": "https://arctic.is.tue.mpg.de/"
+        }
+      ],
+      "benchmark_protocol_ids": [
+        "arctic_val_exo_v1",
+        "arctic_val_ego_v1"
+      ]
+    },
+    {
+      "id": "moyo",
+      "name": "MOYO",
+      "status": "upstream-license-bound",
+      "local_root": "data/MOYO",
+      "tasks": [
+        "monocular_motion_capture"
+      ],
+      "benchmark_ids": [],
+      "access": [
+        {
+          "label": "Official dataset and access instructions",
+          "kind": "upstream",
+          "url": "https://moyo.is.tue.mpg.de/"
+        }
+      ],
+      "benchmark_protocol_ids": [
+        "moyo_smplx_v1"
+      ]
+    },
+    {
+      "id": "dexycb",
+      "name": "DexYCB",
+      "status": "upstream-license-bound",
+      "local_root": "data/DexYCB",
+      "tasks": [
+        "monocular_motion_capture"
+      ],
+      "benchmark_ids": [],
+      "access": [
+        {
+          "label": "Official dataset and access instructions",
+          "kind": "upstream",
+          "url": "https://dex-ycb.github.io/"
+        }
+      ],
+      "benchmark_protocol_ids": [
+        "dexycb_s0_test_v1"
+      ]
+    },
+    {
+      "id": "ho3d",
+      "name": "HO3D",
+      "status": "upstream-license-bound",
+      "local_root": "data/HO3D",
+      "tasks": [
+        "monocular_motion_capture"
+      ],
+      "benchmark_ids": [],
+      "access": [
+        {
+          "label": "Official dataset and access instructions",
+          "kind": "upstream",
+          "url": "https://github.com/shreyashampali/ho3d"
+        }
+      ],
+      "benchmark_protocol_ids": [
+        "ho3d_v3_evaluation_v1"
       ]
     }
   ],
