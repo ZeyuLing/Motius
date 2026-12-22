@@ -11,6 +11,7 @@ import json
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import lfilter
 from scipy.spatial.transform import Rotation as R
 
 I = np.array(
@@ -175,6 +176,8 @@ core = np.setdiff1d(idx, digits)
 
 
 def knots(t, ids, values):
+    if len(ids) == 1:
+        return np.broadcast_to(values[0], (len(t),) + values.shape[1:])
     return CubicSpline(ids, values, bc_type="natural")(t)
 
 
@@ -195,17 +198,26 @@ def unsix(a):
     return np.stack([x, np.cross(z, x), z], -1)
 
 
-def compile_program(xyz, world, plan, *, with_hints=True):
-    """Build NPZ fields from a Vicon73 take and an externally chosen plan."""
+def compile_program(xyz, world, plan, *, with_hints=True, extended=False):
+    """Build NPZ fields from a Vicon73 take and an externally chosen plan.
+
+    extended=True uses int64 frame/millimetre indices, permits a single
+    frame and removes the legacy six-pose budget.
+    """
     xyz = np.asarray(xyz)
     if xyz.ndim != 3 or xyz.shape[1:] != (73, 3):
         raise ValueError("expected Vicon73 source")
     x = xyz[:, ctrl]
     g = np.asarray(world)
     n = len(x)
-    if x.shape != (n, 13, 3) or g.shape != (n, 73, 3, 3) or not 2 <= n <= 32768:
+    if (
+        x.shape != (n, 13, 3)
+        or g.shape != (n, 73, 3, 3)
+        or not (n >= 1 if extended else 2 <= n <= 32768)
+    ):
         raise ValueError("expected T x 73 positions and world rotation matrices")
-    if not np.isfinite(x).all() or np.max(abs(x)) > 32.767:
+    storage = "i8" if extended else "i2"
+    if not np.isfinite(x).all() or np.max(abs(x)) > (9e15 if extended else 32.767):
         raise ValueError("control points exceed the signed millimetre range")
     a = plan
     v = g[:, orient, :, axis].swapaxes(0, 1)
@@ -214,7 +226,7 @@ def compile_program(xyz, world, plan, *, with_hints=True):
     for indices in [a["keys"], a["poses"], [a["focus"]]]:
         if not all(isinstance(i, (int, np.integer)) and 0 <= i < n for i in indices):
             raise ValueError("invalid frame")
-    if not 1 <= len(a["poses"]) <= 6:
+    if not extended and not 1 <= len(a["poses"]) <= 6:
         raise ValueError("expected 1 to 6 pose frames")
     t = np.arange(n)
     h = np.array(sorted(set([0, n - 1, a["focus"]] + a["keys"])))
@@ -243,14 +255,14 @@ def compile_program(xyz, world, plan, *, with_hints=True):
             ]
         )
     ids = np.array(sorted(set([a["focus"]] + a["poses"])))
-    if len(ids) > 6:
+    if not extended and len(ids) > 6:
         candidates = [i for i in range(len(ids)) if ids[i] != a["focus"]]
         drop = min(candidates, key=lambda i: min(abs(ids[i] - np.delete(ids, i))))
         ids = np.delete(ids, drop)
     pr = {
         "length": n,
-        "keys": h.astype("i2"),
-        "xyz": np.rint(x[h] * 1000).astype("i2"),
+        "keys": h.astype(storage),
+        "xyz": np.rint(x[h] * 1000).astype(storage),
         "axes": np.rint(v[h] * 32767).astype("i2"),
         "relations": json.dumps(a["relations"]),
         "focus": a["focus"],
@@ -258,24 +270,45 @@ def compile_program(xyz, world, plan, *, with_hints=True):
         "intent": a["intent"],
     }
 
+    if extended:
+        pr["format_version"] = 2
     if with_hints:
         pr.update(
-            pose_frames=ids.astype("i2"),
+            pose_frames=ids.astype(storage),
             pose=np.rint(six(g[ids][:, sparse]) * 32767).astype("i2"),
         )
     return pr
 
 
+def _nearest(t, keys):
+    k = np.searchsorted(keys, t)
+    return np.minimum(
+        abs(keys[np.maximum(k - 1, 0)] - t), abs(t - keys[np.minimum(k, len(keys) - 1)])
+    )
+
+
+def _pose_filter(t, keys, q):
+    # The sum of left and right exponential recurrences double counts the
+    # observation at the current frame. Avoid allocating T x K distances.
+    v = np.zeros((len(t), 133))
+    v[keys, :132] = q.reshape(-1, 132)
+    v[keys, 132] = 1
+    a = [1, -np.exp(-1 / 9)]
+    y = lfilter([1], a, v, axis=0) + lfilter([1], a, v[::-1], axis=0)[::-1] - v
+    return (y[:, :132] / np.maximum(y[:, 132:], 1.0e-9)).reshape(-1, 22, 6)
+
+
 def decode(path):
     with np.load(path) as z:
         n = int(z["length"])
-        if not 2 <= n <= 32768:
+        extended = int(z.get("format_version", 1)) == 2
+        if not (n >= 1 if extended else 2 <= n <= 32768):
             raise ValueError("unsupported clip length")
         t = np.arange(n)
         h = z["keys"].astype(int)
         if (
             h.ndim != 1
-            or len(h) < 2
+            or len(h) < min(2, n)
             or h[0] != 0
             or h[-1] != n - 1
             or np.any(np.diff(h) <= 0)
@@ -291,8 +324,11 @@ def decode(path):
         for name, i, j in json.loads(str(z["relations"])):
             rel[i : j + 1, ["Lfoot", "Rfoot", "Lhand", "Rhand", "pair"].index(name)] = 1
         beat[:, 0] = np.exp(-abs(t - int(z["focus"])) / 5)
-        for i, _ in json.loads(str(z["phases"])):
-            beat[:, 1] = np.maximum(beat[:, 1], np.exp(-abs(t - i) / 4))
+        phase_ids = np.array(
+            sorted(i for i, _ in json.loads(str(z["phases"]))), dtype=int
+        )
+        if len(phase_ids):
+            beat[:, 1] = np.exp(-_nearest(t, phase_ids) / 4)
         beat[h, 2] = 1
         i = np.searchsorted(h, t)
         beat[:, 3] = np.minimum(h[i] - t, t - h[np.maximum(i - 1, 0)]) / 8
@@ -302,17 +338,28 @@ def decode(path):
         hint = None
         if "pose_frames" in z:
             keys = z["pose_frames"].astype(int)
+            if (
+                keys.ndim != 1
+                or not len(keys)
+                or keys[0] < 0
+                or keys[-1] >= n
+                or np.any(np.diff(keys) <= 0)
+            ):
+                raise ValueError("expected increasing in-range hint frames")
             hint = unsix(z["pose"].astype(float) / 32767)
             q = six(tr(B[keys])[:, None] @ hint)
-            for j in range(len(keys)):
-                weight = np.exp(-abs(t - keys[j]) / 9)
-                poses += weight[:, None, None] * q[j]
-                m += weight
-            poses /= np.maximum(m[:, None, None], 1.0e-9)
-            m = np.exp(-np.min(abs(t[:, None] - keys[None]), axis=1) / 10)
+            if len(keys) > 6:
+                poses = _pose_filter(t, keys, q)
+            else:
+                for j in range(len(keys)):
+                    weight = np.exp(-abs(t - keys[j]) / 9)
+                    poses += weight[:, None, None] * q[j]
+                    m += weight
+                poses /= np.maximum(m[:, None, None], 1.0e-9)
+            m = np.exp(-_nearest(t, keys) / 10)
         Z = (X - X[:, :1]) @ B
         U = V @ B
-        vel = mv(tr(B), np.gradient(X[:, 0], axis=0))
+        vel = mv(tr(B), np.gradient(X[:, 0], axis=0)) if n > 1 else np.zeros((1, 3))
         w = log(tr(B) @ np.roll(B, -1, 0))
         w[-1] = 0
         feat = np.c_[

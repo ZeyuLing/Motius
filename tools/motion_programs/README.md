@@ -50,3 +50,7 @@ Input NPZ fields are xyz [T,73,3], g [T,73,3,3] world rotations, times [T] in se
 A constant heading in degrees rotates the protected action with the travel direction. At zero heading the walk follows +Z. The upper subtree keeps its source rotations in this frame and its source positions relative to Spine. The pelvis and absolute path can change. The solver bounds the change to the source local Spine rotation, which can still be substantial. The compatibility check rejects large pelvis deviations or leg jumps as a heuristic. It cannot verify balance, anatomical limits, task meaning or weapon contact.
 
 Optional sparse curves use seconds. A finger_curve such as {"joint":29,"axis":0,"keys":[[0.2,0],[0.4,15],[0.7,0]]} releases one local rotation and applies a relative angle in degrees. An expression override such as {"channel":2,"keys":[[0.2,0],[0.4,0.95],[0.7,0]]} replaces that channel on the interval only. A scene without a source can provide face_curves mapping channel names to pairs of time and value. No stream is created by default. The runtime has no learned face or grasp synthesis.
+
+## Long-sequence Vicon73 flow
+
+See [the tensor contracts and sampling design](LONG_FLOW.md) for the PyTorch 2.6 implementation, training losses, exact local attention context, style conditioning and editing. Run `python -m unittest test_long_flow` for synthetic tests. Training data and trained checkpoints are separate.
