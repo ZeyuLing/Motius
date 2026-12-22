@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from channels import render
 from edit_motion import (
     apply_channels,
     compatible,
@@ -19,6 +20,45 @@ from scene import P
 
 
 def run(spec, offsets=None, source=None):
+    if "channels" in spec:
+        if (
+            spec.keys() != {"frames", "fps", "channels"}
+            or spec["fps"] != 30
+            or offsets is None
+        ):
+            raise ValueError(
+                "Channel programs require frames, fps=30, channels and offsets"
+            )
+        n = spec["frames"]
+        b = np.loadtxt(offsets)
+        result = render(spec["channels"], n, b)
+        names = [x["id"] for x in spec["channels"]["frames"]]
+        obj = result["transforms"]
+        motion = {
+            key: result[key]
+            for key in ("root", "xyz", "local_rot", "feet", "drop", "lean")
+        }
+        motion.update(
+            times=np.arange(n) / 30,
+            parents=P,
+            offsets=b,
+            object_names=np.asarray(names, dtype=str),
+            object_positions=np.stack([obj[k][0] for k in names], 1)
+            if names
+            else np.empty((n, 0, 3)),
+            object_rotations=np.stack([obj[k][1] for k in names], 1)
+            if names
+            else np.empty((n, 0, 3, 3)),
+        )
+        return (
+            spec,
+            motion,
+            {
+                "keys": result["keys"],
+                "budget": result["budget"],
+                "pin_errors_mm": [err * 1000 for err in result["errors"]],
+            },
+        )
     if "source" in spec:
         if source is None or source.stem != spec["source"]:
             raise ValueError("Provide the named source motion")

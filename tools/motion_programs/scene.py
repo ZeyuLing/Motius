@@ -166,7 +166,7 @@ def two_bone(origin, target, hint, u, v, reference):
     )
 
 
-def execute(program, b, assist="full"):
+def execute(program, b, assist="full", *, bind=None):
     objects, links = constraints(program)
     f = np.arange(program["frames"])
     n = len(f)
@@ -194,6 +194,10 @@ def execute(program, b, assist="full"):
     drop = smooth_extra(root[:, 1] - upper, 2)
     root[:, 1] -= drop
     j[:, 0] = root
+    if bind is not None:
+        if links:
+            raise ValueError("Cannot combine two wrist solvers")
+        links = bind(root, H)
     for k in range(2):
         j[:, 1 + k] = root + g[:, 0] @ b[1 + k]
         g[:, 1 + k], g[:, 4 + k], _ = two_bone(
