@@ -6,6 +6,7 @@ filter history. The filter never changes bone lengths or scales the body.
 """
 
 from typing import NamedTuple
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -22,7 +23,14 @@ def delay(x, n):
 def stencil():
     """Endpoint regressions of several time scales, including constant and linear motion."""
     rows = []
-    for width, degree, lag in [(1, 0, 0), (3, 0, 1), (5, 1, 0.20), (8, 1, 0.55), (11, 2, 0.30), (11, 1, 1.6)]:
+    for width, degree, lag in [
+        (1, 0, 0),
+        (3, 0, 1),
+        (5, 1, 0.20),
+        (8, 1, 0.55),
+        (11, 2, 0.30),
+        (11, 1, 1.6),
+    ]:
         t = torch.arange(1 - width, 1, dtype=torch.float64) + lag
         poly = torch.stack([t**i for i in range(degree + 1)], 1)
         taps = torch.linalg.pinv(poly)[0]
@@ -32,7 +40,12 @@ def stencil():
 
 def tangent(r):
     return 0.5 * torch.stack(
-        (r[..., 2, 1] - r[..., 1, 2], r[..., 0, 2] - r[..., 2, 0], r[..., 1, 0] - r[..., 0, 1]), -1
+        (
+            r[..., 2, 1] - r[..., 1, 2],
+            r[..., 0, 2] - r[..., 2, 0],
+            r[..., 1, 0] - r[..., 0, 1],
+        ),
+        -1,
     )
 
 
@@ -45,7 +58,20 @@ def retract(d):
     dxy = x * y
     dxz = x * z
     dyz = y * z
-    M = torch.stack((-(b + c), dxy - z, dxz + y, dxy + z, -(a + c), dyz - x, dxz - y, dyz + x, -(a + b)), -1)
+    M = torch.stack(
+        (
+            -(b + c),
+            dxy - z,
+            dxz + y,
+            dxy + z,
+            -(a + c),
+            dyz - x,
+            dxz - y,
+            dyz + x,
+            -(a + b),
+        ),
+        -1,
+    )
     return torch.eye(3, dtype=d.dtype, device=d.device) + (M * (2 / (1 + a + b + c))[..., None]).unflatten(
         -1, (3, 3)
     )
@@ -177,10 +203,52 @@ class MotionObserver(nn.Module):
         root = torch.cat([path[:, :, :1], height, path[:, :, 1:]], -1)
         result = relative + root[:, :, None]
         new = MotionState(
-            x[:, -10:].clone(), q[:, -10:].clone(), hidden, feet[:, -1:].clone(), path[:, -1:].clone()
+            x[:, -10:].clone(),
+            q[:, -10:].clone(),
+            hidden,
+            feet[:, -1:].clone(),
+            path[:, -1:].clone(),
         )
         return result, world, new, conf, correction
 
     def to_local(self, world):
         local = world.index_select(2, self.parents[1:]).mT @ world[:, :, 1:]
         return torch.cat((world[:, :, :1], local), 2)
+
+    def forward_kinematics(self, rot6d, rest, trans):
+        """Place the 22 body joints using the shape observed at each frame.
+
+        The root rotation is global. All other rotations are local. FlowHMR
+        flattens the first two matrix columns in row-major order. The other
+        joints, if supplied, are left out of the body solve.
+        """
+        if rot6d.ndim != 4 or rot6d.shape[2] < 22 or rot6d.shape[3] != 6:
+            raise ValueError("Expected [B,T,J,6] rotations for at least 22 joints")
+        b, t = rot6d.shape[:2]
+        if rest.shape != (b, t, 22, 3) or trans.shape != (b, t, 3):
+            raise ValueError("Expected aligned rest joints and body translations")
+        a, c = rot6d[:, :, :22].unflatten(-1, (3, 2)).unbind(-1)
+        a = F.normalize(a, dim=-1)
+        c = F.normalize(c - (a * c).sum(-1, keepdim=True) * a, dim=-1)
+        local = torch.stack((a, c, torch.linalg.cross(a, c)), -1)
+        world = [local[:, :, 0]]
+        for j, parent in enumerate(PARENTS[1:], 1):
+            world.append(world[parent] @ local[:, :, j])
+        world = torch.stack(world, 2)
+        offsets = rest - rest.index_select(2, self.parents)
+        bones = (world.index_select(2, self.parents) @ offsets.unsqueeze(-1)).squeeze(-1)
+        return trans[:, :, None] + rest[:, :, :1] + self.chain @ bones, world
+
+    def filter_body(self, rot6d, rest, trans, state=None):
+        """Update a decoded body, preserving finger rotations and the current shape.
+
+        The emitted stream starts with the pelvis at the horizontal origin.
+        Give each track its own state, in the order that frames were received.
+        """
+        if state is not None and state.positions.shape[0] != len(rot6d):
+            raise ValueError("Reset motion state before changing batch size")
+        x, r = self.forward_kinematics(rot6d, rest, trans)
+        p, w, state, support, _ = self.forward(x, r, state)
+        local = self.to_local(w)[..., :2].flatten(-2)
+        rotations = torch.cat([local, rot6d[:, :, 22:]], 2)
+        return rotations, p[:, :, 0] - rest[:, :, 0], p, support, state

@@ -4,8 +4,14 @@ import numpy as np
 import pytest
 import torch
 import yaml
+
 from motius.models.flowhmr.bundle import ASSETS, FlowHMRBundle
-from motius.models.flowhmr.streaming import StreamingFlowHMR, decode_body, OnlineOdometry, SupportVelocity
+from motius.models.flowhmr.streaming import (
+    OnlineOdometry,
+    StreamingFlowHMR,
+    SupportVelocity,
+    decode_body,
+)
 from motius.models.flowhmr.streaming.odometry import integrate, observe
 
 
@@ -46,7 +52,15 @@ def test_causal_image_motion_and_cache():
     assert not torch.allclose(y[:, 70:], alt[:, 70:])
     state = None
     out = []
-    for a, b in [(0, 1), (1, 9), (9, 67), (67, 120), (120, 168), (168, 365), (365, 387)]:
+    for a, b in [
+        (0, 1),
+        (1, 9),
+        (9, 67),
+        (67, 120),
+        (120, 168),
+        (168, 365),
+        (365, 387),
+    ]:
         part, state = flow(x[:, a:b], c[:, a:b], state=state, cache=True)
         out.append(part)
         old, refiner, layers = state
@@ -180,3 +194,32 @@ def test_observer_gradient_has_no_lookahead_and_equivariant_yaw():
     u, v, *_ = net(p, M @ rot)
     torch.testing.assert_close(u, y @ M.T, atol=4e-6, rtol=1e-5)
     torch.testing.assert_close(v, M @ q, atol=4e-6, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_shape_aware_filter_preserves_hands_and_reproduces_fk():
+    from motius.models.flowhmr.streaming.observer import MotionObserver, retract
+
+    torch.manual_seed(117)
+    model = MotionObserver(hidden=32).eval()
+    angles = torch.randn(2, 49, 52, 3) * 0.12
+    r = retract(angles)[..., :2].flatten(-2)
+    t = torch.randn(2, 49, 3) * 0.012 + torch.tensor([1.7, 0.9, -0.3])
+    rest = torch.randn(2, 1, 22, 3) * 0.12 + torch.randn(2, 49, 22, 3) * 0.003
+    original = [v.clone() for v in (r, rest, t)]
+    q, trans, p, weights, _ = model.filter_body(r, rest, t)
+    for after, before in zip((r, rest, t), original, strict=True):
+        torch.testing.assert_close(after, before, rtol=0, atol=0)
+    assert torch.equal(r[:, :, 22:], q[:, :, 22:])
+    assert torch.count_nonzero(p[:, 0, 0, ::2]) == 0
+    recovered, _ = model.forward_kinematics(q, rest, trans)
+    torch.testing.assert_close(recovered, p, atol=1e-6, rtol=1e-5)
+    history = None
+    for sl in [slice(0, 3), slice(3, 5), slice(5, 26), slice(26, 49)]:
+        *actual, history = model.filter_body(r[:, sl], rest[:, sl], t[:, sl], history)
+        for x, y in zip(actual, (q, trans, p, weights), strict=True):
+            torch.testing.assert_close(x, y[:, sl], atol=2e-6, rtol=1e-5)
+    with pytest.raises(ValueError):
+        model.filter_body(r[:1], rest[:1], t[:1], history)
+    with pytest.raises(ValueError):
+        model.filter_body(r, rest[:, :-1], t)
