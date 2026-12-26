@@ -84,9 +84,10 @@ def clear_digits(local, rig, root, locked, clearance=0.0002):
     branched joint prioritize its direct children. Unreachable rigid points
     remain visible to the explicit feasibility check.
     """
+    threshold = clearance if clearance > 0.0002 else 0.0
     xyz = rig.positions(local, root).astype(float)
     for side, (start, stop) in enumerate(((39, 63), (12, 36))):
-        if not locked[:, side].any() or xyz[:, start:stop, 1].min() >= 0:
+        if not locked[:, side].any() or xyz[:, start:stop, 1].min() >= threshold:
             continue
         world = to_global(local.astype(float), rig.parents)
         sideways = unit(world[:, start, ::2, 0])
@@ -97,7 +98,7 @@ def clear_digits(local, rig, root, locked, clearance=0.0002):
             tree[j] = [*children, *(i for k in children for i in tree[k])]
         for j in range(start + 1, stop):
             sub = tree[j]
-            if not sub or xyz[:, sub, 1].min() >= 0.0:
+            if not sub or xyz[:, sub, 1].min() >= threshold:
                 continue
             base = xyz[:, j]
             rel = xyz[:, sub] - base[:, None]

@@ -256,6 +256,14 @@ class Program:
                         "Socket needs a finite prop-space point and carrier rotation"
                     )
                 orientation(b["carrier"], [b["start"]])
+            if "palm_support" in b and (
+                b["palm_support"] not in ("plant", "slide")
+                or b["joint"] not in EFFECTORS[:2]
+                or b.get("space", "world") != "world"
+                or "orientation" not in b
+                or "marker" not in b
+            ):
+                raise ValueError("A palm support needs a world hand socket")
             if "cylinder_radius" in b:
                 radius = float(b["cylinder_radius"])
                 if (

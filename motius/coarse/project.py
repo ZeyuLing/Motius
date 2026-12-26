@@ -129,6 +129,44 @@ def _root_delta(x, bones, target, required, cap, minimum=None):
     return delta
 
 
+def _lift_bound(g, x, rig):
+    crown = x[:, 7] + vec(g[:, 7], rig.offsets[8])
+    low = np.minimum(x[:, [*range(10), 12, 13, 16, 20], 1].min(1), crown[:, 1])
+    need = np.maximum(0.0, 0.009 - low)
+    return np.maximum(need, smooth(need, 2.0)) - np.maximum(0.0, low - 0.009)
+
+
+def _palm_floor(g, x, root, rig, goals, pinned, limit, delta):
+    """Use a small spine turn when spread hands would pull the hips underground."""
+    from .continuity import matrix
+
+    b = rig.body
+    reach = norm(b[BENDS]) + norm(b[TIPS])
+    reach[:2] += norm(b[BASES[:2]])
+
+    def residual(z, d, minimum):
+        radius = norm(goals - z[:, [12, 8, 20, 16]] - d[:, None])
+        return np.maximum(minimum - d[:, 1], ((radius - reach) * pinned).max(-1))
+
+    minimum = _lift_bound(g, x, rig)
+    fail = residual(x, delta, minimum) > 1.0e-5
+    if fail.any():
+        # Keep the upper and lower body poses internally coherent. Test
+        # the whole interval, including floor and feet, before accepting.
+        weight = smooth(maximum_filter1d(fail.astype(float), 7), 1.65)
+        axis = unit(np.cross(x[:, 4] - x[:, 1], [0.0, -1.0, 0.0]))
+        for angle in (3.0, 6.0, 10.0, 15.0, 22.0):
+            turn = matrix(axis * (np.radians(angle) * weight)[:, None])
+            trial = g.copy()
+            trial[:, 1:16] = turn[:, None] @ g[:, 1:16]
+            pos = fk(trial, b, root)
+            bound = _lift_bound(trial, pos, rig)
+            shift = _root_delta(pos, b, goals, pinned, limit, bound)
+            if residual(pos, shift, bound).max() <= 1.0e-5:
+                return trial, pos, shift, bound
+    return g, x, delta, minimum
+
+
 def _clavicle(g, x, b, j, goal, reserve=None):
     base = BASES[j]
     shoulder = base - 1
@@ -360,6 +398,14 @@ def project(
             need = np.maximum(0.0, 0.009 - low)
             minimum = np.maximum(need, smooth(need, 2.0)) - np.maximum(0.0, low - 0.009)
     delta = _root_delta(x, b, goals, pinned, root_limit, minimum)
+    if (
+        floor
+        and program is not None
+        and any(bind.get("palm_support") for bind in program.bindings)
+    ):
+        g, x, delta, minimum = _palm_floor(
+            g, x, root, rig, goals, pinned, root_limit, delta
+        )
     # Spread necessary contact corrections into nearby free frames.
     active = pinned.any(-1)
     if minimum is not None:
@@ -379,7 +425,13 @@ def project(
     for j in range(4):
         if frozen_upper and j < 2:
             continue
-        if soft == 0.0 and not hard[:, j].any() and (j < 2 or not floor):
+        # Even a completely free arm may hit the ground after a leg or
+        # shoulder length change. Do not skip its height inequality.
+        if (
+            soft == 0.0
+            and not hard[:, j].any()
+            and (not floor or (j < 2 and x[:, TIPS[j], 1].min() >= 0.043))
+        ):
             continue
         tip = TIPS[j]
         w = soft + (1 - soft) * fade(hard[:, j])
@@ -532,7 +584,14 @@ def project(
         if floor and not frozen_digits and not frozen_upper and locked[:, :2].any():
             from .clearance import clear_digits
 
-            clear_digits(output.local, rig, root, locked)
+            palms = any(b.get("palm_support") for b in program.bindings)
+            if palms and continuity:
+                from .palm import approach
+
+                approach(output.local, root, rig, locked)
+            clear_digits(
+                output.local, rig, root, locked, clearance=0.006 if palms else 0.0002
+            )
         if any("cylinder_radius" in b for b in program.bindings):
             if frozen_digits or frozen_upper:
                 raise ValueError("Locked finger tracks conflict with cylinder wrapping")

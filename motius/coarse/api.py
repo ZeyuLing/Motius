@@ -48,7 +48,7 @@ def parse_json(source, *, repair=False):
         return data, pos
 
 
-def load_program(path, *, repair=False):
+def load_program(path, *, repair=False, palms=None):
     """Read either a compiled program or independent JSON tracks."""
     data, offset = parse_json(Path(path).read_text(), repair=repair)
     if offset is not None:
@@ -56,9 +56,18 @@ def load_program(path, *, repair=False):
             f"Inserted one missing ] at character {offset} in {path}", stacklevel=2
         )
     if "values" in data or data.get("format") == "tracks-v1":
+        if palms:
+            raise ValueError(
+                "Use palm support inference on author JSON before compilation"
+            )
         p = Program.from_dict(data)
         return scene(p, data["objects"]) if data.get("objects") else p
-    return Program.author(data)
+    p = Program.author(data)
+    if palms:
+        from .palm import bind_palms
+
+        p = bind_palms(p, data.get("relations", []), palms)
+    return p
 
 
 def invert(
@@ -221,6 +230,7 @@ def refine(
     *,
     authored=False,
     hip_drop=0.0,
+    literal=False,
     fingers=None,
     strict=True,
     floor=True,
@@ -230,12 +240,20 @@ def refine(
     **sampling,
 ):
     """The only learned condition is computed from the executable tracks."""
-    if hip_drop and not authored:
+    if any(b.get("palm_support") for b in program.bindings):
+        authored = True
+    if (hip_drop or literal) and not authored:
         raise ValueError(
             "Use the hip offset only with the author coordinate conversion"
         )
     c = (
-        prepare_draft(program, hip_drop, floor=0.035 if floor else None)
+        prepare_draft(
+            program,
+            hip_drop,
+            floor=0.035 if floor else None,
+            rig=sampler.rig,
+            literal=literal,
+        )
         if authored
         else bind_curves(program)
     )

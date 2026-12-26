@@ -55,6 +55,11 @@ def cli():
         help="Compile track JSON, attach props and optionally change the clock",
     )
     a.add_argument(
+        "--palm-support",
+        choices=["plant", "slide"],
+        help="Use near-floor hand relations as palm sockets on a flat floor",
+    )
+    a.add_argument(
         "--repair-array",
         action="store_true",
         help="Allow a single unambiguous missing ] and report its offset",
@@ -98,6 +103,11 @@ def cli():
         default=0.0,
         help="Legacy pelvis-handle offset in metres",
     )
+    a.add_argument(
+        "--literal-wrists",
+        action="store_true",
+        help="Retain the world wrist path across the legacy hip conversion",
+    )
     a.add_argument("--fingers", type=Path, help="Local named quaternion key tracks")
     a.add_argument(
         "--objects",
@@ -137,7 +147,11 @@ def cli():
             frames=opt.frames,
         )
     else:
-        p = load_program(opt.source, repair=getattr(opt, "repair_array", False))
+        p = load_program(
+            opt.source,
+            repair=getattr(opt, "repair_array", False),
+            palms=getattr(opt, "palm_support", None),
+        )
         if opt.objects:
             p = scene(p, json.loads(opt.objects.read_text()))
         if opt.action == "refine":
@@ -149,6 +163,7 @@ def cli():
                 p,
                 authored=opt.authored,
                 hip_drop=opt.hip_drop,
+                literal=opt.literal_wrists,
                 fingers=fingers,
                 seed=opt.seed,
                 mode=opt.mode,

@@ -351,8 +351,15 @@ def retarget(
     ).reshape(n, -1)
     # Keep explicit contacts exact. The wrist tracks outside contact may follow
     # the performer, and unplanted feet may reflect the new leg length.
+    rotations = source.local
+    if any(b.get("palm_support") for b in program.bindings):
+        # Repeated local/world conversions amplify the float32 error in
+        # the shoulder chain at each retarget. Start from an orthogonal pose.
+        from .kinematics import from_six, six
+
+        rotations = from_six(six(rotations).astype(float))
     result = project(
-        source.local,
+        rotations,
         c,
         target,
         program,

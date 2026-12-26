@@ -11,18 +11,26 @@ from .kinematics import BASES, BENDS, TIPS, Rig, heading, norm, tr, trunk, vec
 from .program import EFFECTORS, Program, positions
 
 
-def hip_origin(program: Program, below=0.0):
+def hip_origin(program: Program, below=0.0, *, literal=False):
     """Convert a virtual pelvis handle to the midpoint of the two hip joints.
 
     The old drafting convention places the midpoint 84.66 mm below the
     handle, angled by pelvic roll. New programs are already hip-centred.
-    Local upper-body tracks follow the handle; world locks remain in place.
+    By default local upper-body tracks follow the displaced handle. For a
+    literal relative position in the original handle frame, use literal=True.
+    Neither conversion changes a prescribed world target.
     """
     if not np.isfinite(below) or below < 0:
         raise ValueError("Expected non-negative hip drop in metres")
     if below == 0:
         return program
-    if program.tracks.keys() & {"root", "body", "tilt", "Lknee", "Rknee"}:
+    if (literal and program.tracks) or program.tracks.keys() & {
+        "root",
+        "body",
+        "tilt",
+        "Lknee",
+        "Rknee",
+    }:
         program = program.dense()
     values = program.values.copy()
     pitch, roll = values[:, 6], values[:, 8]
@@ -37,6 +45,11 @@ def hip_origin(program: Program, below=0.0):
         * below
     )
     values[:, :3] += vec(heading(values[:, 3]), local)
+    if literal:
+        values[:, 9:15].reshape(-1, 2, 3)[:] -= local[:, None]
+        if values.shape[1] > 21:
+            elbow = values[:, 21:27].reshape(-1, 2, 3)
+            elbow -= local[:, None] * (norm(elbow) > 0)[..., None]
     if values.shape[-1] > 21:
         knees = values[:, 27:33].reshape(-1, 2, 3)
         knees -= local[:, None] * (norm(knees) > 0)[..., None]
@@ -145,10 +158,26 @@ def reconcile_trunk(program: Program, max_pitch=65.0, max_roll=50.0):
     return replace(base, values=v) if changed else program
 
 
-def prepare_draft(program, hip_drop=0.0, stiffness=45.0, floor=0.035):
+def prepare_draft(
+    program, hip_drop=0.0, stiffness=45.0, floor=0.035, *, rig=None, literal=False
+):
     """Prepare an open-ended authored program. Do not change finite world locks."""
-    program = hip_origin(reconcile_trunk(program), hip_drop)
+    palms = [b for b in program.bindings if b.get("palm_support")]
+    program = hip_origin(
+        reconcile_trunk(program), hip_drop, literal=literal or bool(palms)
+    )
     c = bind_curves(program, stiffness)
+    if palms:
+        from .palm import balance
+
+        if rig is None:
+            raise ValueError("Palm supports require the target rig for reach checks")
+        # The palm attitude is a property of the support surface. It is
+        # reconstructed at the socket, not learned from a short square pulse.
+        for b in palms:
+            j = EFFECTORS.index(b["joint"])
+            c[b["start"] : b["end"] + 1, 39 + 6 * j : 45 + 6 * j] = 0.0
+        c = balance(c, program, rig)
     if floor is not None:
         # Lift a non-prescribed wrist that would pass through the ground.
         world, actor = constraints(program)

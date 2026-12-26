@@ -158,3 +158,16 @@ Restore at the same logical local paths on each training host. The replica verif
 An optional `box` on a scene object gives its full XYZ dimensions in metres. The flat-palm solver supports one oriented box and one or two hand sockets at a time. Set the point on a face and the local wrist offset toward the plane. For example, for a level box of dimensions `[0.4,0.28,0.3]`, the left socket can use `point=[0.2,0,0]`, `grip=[0,0,0,1]` and `offset=[-0.018,0,0.075]`. Mirror the X coordinates for the right socket. An ordinary point binding alone supplies no prop volume. The scene operation preserves the entire carrier trajectory through temporal edits. It checks segment intersections, fingertip positions and floor clearance at sample times. It does not check continuous-time collision, force closure or skin geometry.
 
 Use `edit.retarget(source, curves, program, original, target)` for a fixed world path. With explicit permission to translate the prop, add `movable=True, world_pins=[66]` to retain frame 66. The operation returns both the motion and the shared translation to apply to the prop. A box resting on the floor remains pinned there. An unreachable or colliding configuration fails strict export. Specifying a whole hand animation and a flat palm pose simultaneously raises an error.
+
+## Hand support on a horizontal floor
+
+```bash
+python -m motius.coarse compile draft.json contact.json --palm-support plant
+python -m motius.coarse refine contact.json take.npz --authored --checkpoint adapted/ema.pt --bvh take.bvh
+```
+
+Use this opt-in conversion for a text author's hand supports on level ground. A hand relation such as `["Rhand",57,69]` must overlap a near-floor wrist path. A low hand alone never triggers a support. Existing scene bindings take precedence. `plant` holds one horizontal location throughout a compact span. `slide` follows the original horizontal path. Both attach a hand-local pad to the ground. Review the emitted `bindings` before assuming an event was identified. A physical tool or an elevated surface should supply an actual socket.
+
+The program keeps the original editable tracks and inclusive frame numbers. Before denoising, the compiler adjusts translation and pitch for reach using the target bone lengths. This conversion can substantially change a physically impossible silhouette. After denoising, exact FK, hand orientation and finger clearance are checked on the sampled frames. The geometric proxy does not establish skin contact or dynamic balance.
+
+Use the same coordinate convention in `weak` and `refine`. For legacy programs with a virtual handle above the hip midpoint, `--hip-drop` sets the vertical offset in metres. `--literal-wrists` preserves the corresponding wrist world positions. Palm supports use this conversion automatically. Export `Rig.as_dict()` as JSON for `weak --rig` when training with supported palms. The rig never becomes a conditioning token.

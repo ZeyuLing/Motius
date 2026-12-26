@@ -22,12 +22,14 @@ from .program import CONDITION, Program, condition
 from .space import change_state, moving
 
 
-def collect(programs, destination, hip_drop=0.0):
+def collect(programs, destination, hip_drop=0.0, *, rig=None, literal=False):
     tracks, keys, sizes = [], [], []
     for key, prog in programs:
         if prog.frames < 3:
             raise ValueError("Need three frames to train on dynamics")
-        c, _ = level_for_sampling(prepare_draft(prog, hip_drop))
+        c, _ = level_for_sampling(
+            prepare_draft(prog, hip_drop, rig=rig, literal=literal)
+        )
         tracks.append(condition(c))
         keys.append(key)
         sizes.append(prog.frames)
@@ -168,11 +170,22 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--keys", type=Path)
     parser.add_argument("--hip-drop", type=float, default=0.0)
+    parser.add_argument("--literal-wrists", action="store_true")
+    parser.add_argument(
+        "--rig", type=Path, help="Rig JSON when the source includes flat palm supports"
+    )
     args = parser.parse_args()
+    from .kinematics import Rig
+
+    rig = Rig(**json.loads(args.rig.read_text())) if args.rig else None
     loader = gzip.open if args.programs.suffix == ".gz" else open
     with loader(args.programs, "rt") as f:
         samples = json.load(f)
     keys = json.loads(args.keys.read_text()) if args.keys else sorted(samples)
     collect(
-        ((k, Program.from_dict(samples[k])) for k in keys), args.output, args.hip_drop
+        ((k, Program.from_dict(samples[k])) for k in keys),
+        args.output,
+        args.hip_drop,
+        rig=rig,
+        literal=args.literal_wrists,
     )

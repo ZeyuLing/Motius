@@ -7,7 +7,6 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-
 from motius.coarse.adapt import bind_curves, fair, level_for_sampling
 from motius.coarse.api import Animation, invert, load_program, read_motion
 from motius.coarse.edit import compose, local_keys, lock_upper, resize, retime
@@ -688,3 +687,60 @@ def test_inner_reach_proximal_step_keeps_hard_frames():
         )
         is None
     )
+
+
+def test_handle_to_hips_preserves_literal_endpoints():
+    from motius.coarse.adapt import hip_origin
+
+    _, _, _, p = synthetic()
+    c = p.execute()
+    q = hip_origin(p, 0.08466, literal=True).execute()
+    np.testing.assert_allclose(positions(c), positions(q), atol=1.0e-6)
+    assert np.max(np.abs(c[:, :3] - q[:, :3])) > 0.08
+    legacy = hip_origin(p, 0.08466).execute()
+    np.testing.assert_allclose(legacy[:, 9:15], c[:, 9:15], atol=1.0e-7)
+
+
+def test_inferred_palm_needs_relation_and_floor(tmp_path):
+    from motius.coarse.adapt import prepare_draft
+    from motius.coarse.interaction import controls
+    from motius.coarse.palm import bind_palms
+    from motius.coarse.weak import collect
+
+    rig, _, _, _ = synthetic()
+    raw = {
+        "frames": 31,
+        "root": [[0, 0, 0.52, 0], [30, 0, 0.52, 0.16]],
+        "body": [[0, 0, 58, 0]],
+        "arms": [[[0, 0.28, -0.46, 0.37]], [[0, -0.28, 0.08, 0.37]]],
+        "feet": [[[0, 0.13, 0.076, 0]], [[0, -0.12, 0.076, 0.1]]],
+        "relations": [["Lhand", 6, 21], ["Rhand", 7, 20], ["Lfoot", 0, 29]],
+    }
+    path = tmp_path / "authored.json"
+    path.write_text(json.dumps(raw))
+    assert not load_program(path).bindings
+    p = load_program(path, palms="plant")
+    assert len(p.bindings) == 1
+    assert bind_palms(p, raw["relations"]).bindings == p.bindings
+    assert p.bindings[0]["joint"] == "Lhand"
+    assert p.bindings[0]["palm_support"] == "plant"
+    q = Program.from_dict(p.to_dict())
+    with pytest.raises(ValueError, match="target rig"):
+        prepare_draft(q)
+    c = prepare_draft(q, 0.08466, rig=rig)
+    fixed, r, offset = controls(q, c)
+    assert fixed.sum() == 16
+    xyz = positions(c) + vec(r, offset)
+    np.testing.assert_allclose(xyz[fixed], np.tile(xyz[6, 0], (16, 1)), atol=1.0e-6)
+    np.testing.assert_allclose(xyz[fixed][:, 1], 0.0, atol=1.0e-6)
+    np.testing.assert_allclose(
+        positions(c)[fixed], positions(q.execute())[fixed], atol=1.0e-6
+    )
+    slide = load_program(path, palms="slide")
+    seq = prepare_draft(slide, 0.08466, rig=rig)
+    assert np.ptp(positions(seq)[fixed][:, 2]) > 0.06
+    collect([("planted", q)], tmp_path / "draft.npz", hip_drop=0.08466, rig=rig)
+    with np.load(tmp_path / "draft.npz") as data:
+        np.testing.assert_allclose(
+            data["observations"], condition(level_for_sampling(c)[0]), atol=1.0e-6
+        )
