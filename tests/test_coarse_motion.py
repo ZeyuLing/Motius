@@ -482,3 +482,144 @@ def test_retime_rigid_prop_with_staggered_grasps():
     del broken["carrier"]
     with pytest.raises(ValueError, match="carrier"):
         replace(p, bindings=[broken])
+
+
+def test_exact_author_program_keeps_independent_extrema_and_elbow_hints(tmp_path):
+    from motius.coarse.adapt import hip_origin
+    from motius.coarse.program import sample_track
+
+    timegrid = np.arange(71)
+    spec = {
+        "frames": len(timegrid),
+        "root": [
+            [0, 0, 0.87, 0],
+            [11, 0.08, 0.78, 0.2],
+            [41, 0.09, 0.89, 0.5],
+            [70, 0.3, 0.87, 1.2],
+        ],
+        "body": [[0, 0, -8, 0], [33, 27, 13, -7], [55, 63, 31, 18], [70, 48, 7, 1]],
+        "tilt": [[0, 0, 0, 0], [38, -3, 8, 11], [55, 1, -5, -2]],
+        "arms": [
+            [
+                [0, 0.23, 0, 0.25],
+                [41, 0.31, 0.26, 0.24],
+                [42, 0.27, 0.5, 0.31],
+                [43, 0.29, 0.26, 0.24],
+            ],
+            [[0, -0.3, 0, 0.23]],
+        ],
+        "feet": [
+            [
+                [0, 0.1, 0.075, 0],
+                [9, 0.1, 0.075, 0],
+                [14, 0.12, 0.21, 0.23],
+                [18, 0.1, 0.075, 0.4],
+                [70, 0.1, 0.075, 0.4],
+            ],
+            [[0, -0.11, 0.075, 0]],
+        ],
+        "poses": [9, 43],
+        "poles": {
+            "L": [[5, 0.4, 0.07, 0.2], [31, 0.39, 0.19, 0.12]],
+            "R": [[0, -0.5, 0, 0.2]],
+        },
+        "detail": {
+            "Relbow": [[0, -0.37, 0.04, 0.05]],
+            "Rhand": [[0, 0, 0, 1, 1, 0, 0]],
+        },
+    }
+    program = Program.author(spec)
+    d = program.to_dict()
+    assert d["format"] == "tracks-v1" and "values" not in d
+    path = tmp_path / "motion.json"
+    path.write_text(json.dumps(d))
+    p = load_program(path)
+    raw = p.execute()
+    np.testing.assert_allclose(
+        raw[:, :3], sample_track(spec["root"], timegrid), atol=2e-7
+    )
+    np.testing.assert_allclose(
+        raw[:, 3:6], np.radians(sample_track(spec["body"], timegrid)), atol=2e-7
+    )
+    np.testing.assert_allclose(
+        raw[:, 9:12], sample_track(spec["arms"][0], timegrid), atol=2e-7
+    )
+    np.testing.assert_allclose(
+        raw[:, 15:18], sample_track(spec["feet"][0], timegrid), atol=2e-7
+    )
+    np.testing.assert_array_equal(raw[:, 21:24], 0.0)
+    assert set(p.tracks).intersection({"Lpole", "Rpole"}) == {"Lpole"}
+    np.testing.assert_allclose(
+        raw[:, 24:27], sample_track(spec["detail"]["Relbow"], timegrid), atol=2e-7
+    )
+    np.testing.assert_allclose(
+        raw[:, 45:51], sample_track(spec["detail"]["Rhand"], timegrid, 6), atol=2e-7
+    )
+    np.testing.assert_array_equal(
+        raw[18:, 15:18], np.broadcast_to(raw[18, 15:18], (53, 3))
+    )
+    # Editing one key has no effect on the other channels.
+    d["tracks"]["Lhand"][2][3] = 0.45
+    revised = Program.from_dict(d).execute()
+    assert revised[42, 11] > 0.44
+    np.testing.assert_array_equal(revised[:, :9], raw[:, :9])
+    np.testing.assert_array_equal(revised[:, 12:], raw[:, 12:])
+    q = anchor_transform(p, 1.71, [0.4, 0, -0.5])
+    np.testing.assert_allclose(condition(q.execute()), condition(raw), atol=3e-5)
+    np.testing.assert_allclose(
+        hip_origin(p, 0.08466).execute(),
+        hip_origin(p.dense(), 0.08466).execute(),
+        atol=1e-6,
+    )
+    rr, t = retime(p, 100, [(42, 62)])
+    np.testing.assert_allclose(rr.execute()[62], raw[42], atol=1e-6)
+    assert t[62] == 42
+    with pytest.raises(ValueError):
+        Program.author(dict(spec, tilt=[[71, 0, 0, 0]]))
+
+
+def test_elbow_hint_constrains_swivel_only():
+    from motius.coarse.kinematics import unit
+
+    rig, q, root, source = synthetic()
+    base = replace(source, values=source.values[:, :21])
+    c = base.execute()
+    before = project(q, c, rig, base, floor=False, auto_support=False)
+    x = rig.positions(before.local, before.root)
+    a, b, w = x[:, 37], x[:, 38], x[:, 39]
+    axis = unit(w - a)
+
+    def orth(v):
+        return unit(v - axis * (axis * v).sum(-1, keepdims=True))
+
+    prior = orth(b - a)
+    hint = axis_angle(0, 0.31)
+    pole = orth(vec(hint, prior) + np.cross(axis, prior) * 0.36)
+    t = np.arange(len(root))
+
+    def run(distance):
+        pts = vec(
+            np.swapaxes(heading(c[:, 3]), -1, -2), a + pole * distance - before.root
+        )
+        p = replace(base, tracks={"Lpole": np.c_[t, pts].tolist()})
+        np.testing.assert_array_equal(condition(p.execute()), condition(c))
+        after = project(q, c, rig, p, floor=False, auto_support=False)
+        return rig.positions(after.local, after.root)
+
+    y = run(0.15)
+    far = run(1.1)
+    np.testing.assert_allclose(y[:, 39], w, atol=3e-6)
+    np.testing.assert_allclose(y[:, 38], far[:, 38], atol=3e-6)
+    assert np.mean(norm(orth(y[:, 38] - a) - pole)) < np.mean(norm(prior - pole)) * 0.5
+
+
+def test_retime_preserves_adjacent_beats():
+    _, _, _, base = synthetic(n=65)
+    p = replace(base, events=[10, 11, 12, 16, 30])
+    q, clock = retime(p, 24, [(12, 5)])
+    assert clock[5] == 12
+    assert set(p.events).issubset(clock[q.events].tolist())
+    assert np.all(np.diff(clock) > 0)
+    np.testing.assert_allclose(
+        q.execute()[q.events], p.execute()[clock[q.events].astype(int)], atol=2e-6
+    )

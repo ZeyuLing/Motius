@@ -7,7 +7,7 @@ needed to execute the program. Explicit bindings live in task space.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -28,6 +28,21 @@ from .kinematics import (
 
 CORE, WIDTH, CONDITION = 21, 63, 83
 EFFECTORS = ("Lhand", "Rhand", "Lfoot", "Rfoot")
+CORE_TRACKS = ("root", "body", "tilt", *EFFECTORS)
+BEND_TRACKS = ("Lelbow", "Relbow", "Lknee", "Rknee")
+POLES = ("Lpole", "Rpole")
+ROTATIONS = ("head", *EFFECTORS)
+WORLD_TRACKS = ("root", "Lfoot", "Rfoot")
+SLICES = {
+    name: slice(i * 3, i * 3 + 3) for i, name in enumerate((*CORE_TRACKS, *BEND_TRACKS))
+}
+SLICES.update(
+    {name + "Axis": slice(33 + i * 6, 39 + i * 6) for i, name in enumerate(ROTATIONS)}
+)
+# Pole tracks give a direction to the elbow solver. They are never fed
+# through the metric position channels used by reconstructed elbow keys.
+TRACK_WIDTH = {k: sl.stop - sl.start for k, sl in SLICES.items()}
+TRACK_WIDTH.update(dict.fromkeys(POLES, 3))
 # [root xyz, yaw, chest pitch, twist, pelvis pitch, chest lean, pelvis lean,
 #  wrists(2,xyz) yaw-local, ankles(2,xyz) world, bends(4,xyz), axes(5,6d)]
 WEIGHTS = np.array([1.0, 1.5, 1.0, 0.35, 0.35, 0.25, 0.2, 0.3, 0.2] + [1.0] * 12)
@@ -209,9 +224,11 @@ class Program:
             if not isinstance(t, (int, np.integer)) or not 0 <= t < self.frames:
                 raise ValueError("Invalid event frame")
         for j, track in self.tracks.items():
-            if j not in EFFECTORS:
-                raise ValueError("Independent track must name a wrist or ankle")
-            sample_track(track, np.array([0]))
+            if j not in TRACK_WIDTH or (
+                j in SLICES and SLICES[j].stop > self.values.shape[1]
+            ):
+                raise ValueError(f"Unknown or unavailable independent track {j}")
+            sample_track(track, np.array([0]), TRACK_WIDTH[j])
             time = np.asarray(track)[:, 0]
             if time[0] < 0 or time[-1] >= self.frames or np.any(time != np.rint(time)):
                 raise ValueError("Track times must be frame indices on this program")
@@ -295,9 +312,56 @@ class Program:
         return cls(len(curves), k, v, list(bindings), list(events))
 
     @classmethod
+    def independent(cls, frames, tracks, *, events=(), bindings=(), chart=0.0):
+        """Use the author's exact key times and tangents independently per channel.
+
+        Only events and endpoints share a clock. The shared values are a cache
+        for editors. Execution reads the original sparse keys at every sample.
+        """
+        if not set(CORE_TRACKS).issubset(tracks) or not set(tracks).issubset(
+            TRACK_WIDTH
+        ):
+            raise ValueError("Expected root, body, tilt, both hands and both feet")
+        width = WIDTH if set(tracks).difference(CORE_TRACKS, POLES) else CORE
+        times = np.unique([0, frames - 1, *events])
+        p = cls(
+            frames,
+            times,
+            np.zeros((len(times), width), np.float32),
+            list(bindings),
+            sorted(set(events)),
+            chart,
+            dict(tracks),
+        )
+        p.values = p.render_tracks(times)
+        return p
+
+    def dense(self):
+        """Evaluate unbound keys once before applying a nonlinear frame transform."""
+        if not self.tracks:
+            return self
+        time = np.arange(self.frames)
+        return replace(
+            self,
+            times=time,
+            values=self.render_tracks(time),
+            tracks={k: v for k, v in self.tracks.items() if k in POLES},
+        )
+
+    @classmethod
     def from_dict(cls, d):
         if d.get("fps", FPS) != FPS:
             raise ValueError("Resample at 30 Hz before compiling")
+        if d.get("format") == "tracks-v1":
+            if "values" in d or "times" in d:
+                raise ValueError("Ambiguous program format")
+            return cls.independent(
+                d["frames"],
+                d["tracks"],
+                events=d.get("events", []),
+                bindings=d.get("bindings", []),
+                chart=d.get("chart", 0.0),
+            )
         return cls(
             d["frames"],
             d["times"],
@@ -309,6 +373,18 @@ class Program:
         )
 
     def to_dict(self):
+        if set(CORE_TRACKS).issubset(self.tracks) and all(
+            k in self.tracks or not self.values[:, sl].any() for k, sl in SLICES.items()
+        ):
+            return {
+                "format": "tracks-v1",
+                "fps": FPS,
+                "frames": int(self.frames),
+                "chart": self.chart,
+                "events": [int(t) for t in self.events],
+                "bindings": self.bindings,
+                "tracks": {k: np.asarray(v).tolist() for k, v in self.tracks.items()},
+            }
         return {
             "fps": FPS,
             "frames": int(self.frames),
@@ -325,7 +401,7 @@ class Program:
         }
 
     @classmethod
-    def author(cls, source, stride=6):
+    def author(cls, source, stride=None):
         """Compile independent, editable tracks written in metres and degrees.
 
         A named relation alone is not a hard constraint. A binding has to
@@ -334,45 +410,55 @@ class Program:
         n = source["frames"]
         if not isinstance(n, int) or n < 1 or source.get("fps", FPS) != FPS:
             raise ValueError("Expected positive frames at 30 Hz")
-        t = np.arange(n)
-        root = sample_track(source["root"], t)
-        body = sample_track(source["body"], t)
-        tilt = sample_track(source.get("tilt", [[0, 0, 0, 0]]), t)
         hands, feet = source["arms"], source["feet"]
         if len(hands) != 2 or len(feet) != 2:
             raise ValueError("Expected both hand and both foot tracks")
-        v = np.column_stack(
-            (
-                root,
-                np.radians(body),
-                np.radians(tilt),
-                *(sample_track(track, t) for track in [*hands, *feet]),
-            )
-        )
-        detail = source.get("detail", {})
-        if detail:
-            v = np.pad(v, ((0, 0), (0, WIDTH - CORE)))
-            for i, name in enumerate(("Lelbow", "Relbow", "Lknee", "Rknee")):
-                if name in detail:
-                    v[:, 21 + 3 * i : 24 + 3 * i] = sample_track(detail[name], t)
-            for i, name in enumerate(("head", *EFFECTORS)):
-                if name in detail:
-                    v[:, 33 + 6 * i : 39 + 6 * i] = sample_track(detail[name], t, 6)
+        tracks = {
+            "root": source["root"],
+            "body": source["body"],
+            "tilt": source.get("tilt", [[0, 0, 0, 0]]),
+            **dict(zip(EFFECTORS, (*hands, *feet), strict=True)),
+        }
+        for key in ("body", "tilt"):
+            a = np.asarray(tracks[key], float)
+            sample_track(a, [0])
+            tracks[key] = np.column_stack((a[:, 0], np.deg2rad(a[:, 1:]))).tolist()
+        # A pole suggests the side of the reach line on which to place the
+        # elbow. Only a detail key supplies an actual elbow position.
+        for name, pole in (source.get("poles") or {}).items():
+            if name not in ("L", "R"):
+                raise ValueError("Unknown pole side")
+            tracks[name + "pole"] = pole
+        for name, keys in (source.get("detail") or {}).items():
+            if name not in (*BEND_TRACKS, *ROTATIONS):
+                raise ValueError("Unknown detail track")
+            if name in BEND_TRACKS[:2]:
+                tracks.pop(name[0] + "pole", None)
+            tracks[name if name in BEND_TRACKS else name + "Axis"] = keys
         events = set(source.get("poses", [])) | set(source.get("events", []))
+        for frame, _ in source.get("phases", []):
+            events.add(frame)
         if "focus" in source:
             events.add(source["focus"])
         for _, start, end in source.get("relations", []):
             events.update([start, end])
         for b in source.get("bindings", []):
             events.update([b["start"], b["end"]])
-        program = cls.fit(
-            v,
-            stride,
-            sorted(events),
-            source.get("bindings", []),
-            bool(detail),
-            tolerance=0.025,
+        program = cls.independent(
+            n, tracks, events=sorted(events), bindings=source.get("bindings", [])
         )
+        if stride is not None:
+            program = cls.fit(
+                program.render_tracks(np.arange(n)),
+                stride,
+                sorted(events),
+                program.bindings,
+                program.values.shape[1] == WIDTH,
+                tolerance=0.025,
+            )
+            program = replace(
+                program, tracks={k: v for k, v in tracks.items() if k in POLES}
+            )
         objects = source.get("objects")
         scene_data = source.get("scene")
         if scene_data:
@@ -391,6 +477,12 @@ class Program:
             program = scene(program, objects)
         return program
 
+    @property
+    def key_count(self):
+        """Independent plus shared keys, excluding derived caches and object paths."""
+        shared = 0 if set(CORE_TRACKS).issubset(self.tracks) else len(self.times)
+        return shared + sum(map(len, self.tracks.values()))
+
     def render_tracks(self, t):
         """Interpolate in the original author axes even after rigid placement.
 
@@ -399,9 +491,14 @@ class Program:
         """
         out = self._base_tracks(t)
         for name, track in self.tracks.items():
-            j = EFFECTORS.index(name)
-            out[:, 9 + 3 * j : 12 + 3 * j] = sample_track(
-                track, t, chart=self.chart if j >= 2 else 0.0
+            if name in POLES:
+                continue
+            sl = SLICES[name]
+            out[:, sl] = sample_track(
+                track,
+                t,
+                sl.stop - sl.start,
+                chart=self.chart if name in WORLD_TRACKS else 0.0,
             )
         return out
 

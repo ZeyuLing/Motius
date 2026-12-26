@@ -35,7 +35,7 @@ from .kinematics import (
     unit,
     vec,
 )
-from .program import EFFECTORS, Program, positions
+from .program import EFFECTORS, POLES, Program, positions, sample_track
 
 
 @dataclass
@@ -368,6 +368,27 @@ def project(
             _clavicle(g, x, b, j, target, reserve)
         guide = root + vec(auth, guides[:, j]) - x[:, BASES[j]]
         use = 0.20 * (norm(guides[:, j]) > 0)[:, None]
+        if (
+            program is not None
+            and j < 2
+            and POLES[j] in program.tracks
+            and not use.any()
+        ):
+            # Position relative to the actor gives a ray from the actual
+            # shoulder. Use only its direction in the elbow swivel plane.
+            points = sample_track(program.tracks[POLES[j]], np.arange(n))
+            guide = root + vec(auth, points) - x[:, BASES[j]]
+            ray = unit(target - x[:, BASES[j]])
+            side = guide - (guide * ray).sum(-1, keepdims=True) * ray
+            prior = vec(g[:, BASES[j]], b[BENDS[j]])
+            prior -= (prior * ray).sum(-1, keepdims=True) * ray
+            # Bound the change and fade near singular directions. A long
+            # pole is no more authoritative than a short one.
+            turn = (unit(side) * unit(prior)).sum(-1, keepdims=True)
+            strength = np.clip((norm(side) - 0.01) / 0.05, 0.0, 1.0)[:, None]
+            gain = 0.74 * np.clip((turn + 0.4) / 0.85, 0.0, 1.0) * strength
+            guide = unit(side) * 0.15
+            use = gain
         _two_bone(g, x, b, j, target, guide, use, floor, continuity)
     if continuity and (soft or hard.any() or floor):
         smooth_limb_twist(g, b, frozen_upper)

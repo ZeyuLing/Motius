@@ -123,7 +123,7 @@ def render(task):
     return (
         key,
         c,
-        len(p.times) + sum(len(v) for v in p.tracks.values()),
+        p.key_count,
         p.to_dict() if program else None,
         d,
     )

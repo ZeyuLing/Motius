@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
 
 import numpy as np
@@ -9,7 +10,14 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .adapt import constraints
 from .kinematics import Rig, heading, tr, vec
-from .program import Program, interpolate, positions, sample_track
+from .program import (
+    TRACK_WIDTH,
+    WORLD_TRACKS,
+    Program,
+    interpolate,
+    positions,
+    sample_track,
+)
 from .project import fade, project, smooth
 
 
@@ -47,12 +55,22 @@ def retime(program: Program, frames, alignment=None):
 
     # A single clock for the body and all props. A rounded interval boundary
     # must also be a knot for any other socket active on the same frame.
-    edges = {b[k] for b in program.bindings for k in ("start", "end")}
+    edges = {b[k] for b in program.bindings for k in ("start", "end")} | set(
+        program.events
+    )
     times = np.unique(np.r_[before, sorted(edges)])
     ticks = np.rint(np.interp(times, before, after))
-    if np.any(np.diff(ticks) <= 0):
-        raise ValueError("Retiming collapsed distinct contact or alignment frames")
-    old = np.interp(np.arange(frames), ticks, times)
+    # Allocate distinct target frames for all marked beats. User-provided
+    # time correspondences always win. Pack neighbouring beats inward only
+    # if rounding would otherwise collapse them.
+    segments = np.searchsorted(times, before)
+    for a, b in itertools.pairwise(segments):
+        if ticks[b] - ticks[a] < b - a:
+            raise ValueError("Retiming collapsed distinct contact or event frames")
+        for i in range(a + 1, b):
+            ticks[i] = np.clip(ticks[i], ticks[i - 1] + 1, ticks[b] - (b - i))
+    before, after = times, ticks
+    old = np.interp(np.arange(frames), after, before)
     values = program.render_tracks(old)
     bindings = []
     for b in program.bindings:
@@ -92,7 +110,10 @@ def retime(program: Program, frames, alignment=None):
             sorted({update(row[0]) for row in path} | set(mandatory)), dtype=int
         )
         points = sample_track(
-            path, old[indices], chart=program.chart if k in ("Lfoot", "Rfoot") else 0.0
+            path,
+            old[indices],
+            TRACK_WIDTH[k],
+            chart=program.chart if k in WORLD_TRACKS else 0.0,
         )
         tracks[k] = np.column_stack((indices, points)).tolist()
     return replace(result, chart=program.chart, tracks=tracks), old

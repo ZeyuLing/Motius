@@ -20,6 +20,10 @@ def hip_origin(program: Program, below=0.0):
     """
     if not np.isfinite(below) or below < 0:
         raise ValueError("Expected non-negative hip drop in metres")
+    if below == 0:
+        return program
+    if program.tracks.keys() & {"root", "body", "tilt", "Lknee", "Rknee"}:
+        program = program.dense()
     values = program.values.copy()
     pitch, roll = values[:, 6], values[:, 8]
     local = (
@@ -118,7 +122,9 @@ def reconcile_trunk(program: Program, max_pitch=65.0, max_roll=50.0):
     forward roll cannot physically have an upright pelvis throughout. A
     winding is different from an intentional 20 degree difference of tilt.
     """
-    v = program.values.copy()
+    base = program.dense() if program.tracks.keys() & {"body", "tilt"} else program
+    v = base.values.copy()
+    changed = False
     for upper, lower, limit in ((4, 6, max_pitch), (7, 8, max_roll)):
         angle = v[:, upper] - v[:, lower]
         if np.max(abs(angle)) < np.radians(95.0):
@@ -132,10 +138,11 @@ def reconcile_trunk(program: Program, max_pitch=65.0, max_roll=50.0):
         mix = np.minimum(1.0, 2.5 * energy)
         mix = mix * mix * (3 - 2 * mix)
         delta = gap * (1 - mix) + smooth_gap * mix
+        changed = True
         v[:, lower] = v[:, upper] - np.clip(
             delta, -np.radians(limit), np.radians(limit)
         )
-    return replace(program, values=v)
+    return replace(base, values=v) if changed else program
 
 
 def prepare_draft(program, hip_drop=0.0, stiffness=45.0, floor=0.035):

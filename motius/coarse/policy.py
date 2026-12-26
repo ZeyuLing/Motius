@@ -110,8 +110,10 @@ def anchor_transform(program: Program, angle=0.0, offset=(0.0, 0.0, 0.0)):
     tracks = {}
     for key, data in program.tracks.items():
         independent = np.array(data, dtype=float, copy=True)
-        if key in ("Lfoot", "Rfoot"):
+        if key in ("root", "Lfoot", "Rfoot"):
             independent[:, 1:] = vec(r, independent[:, 1:]) + d
+        if key == "body":
+            independent[:, 1] += angle
         tracks[key] = independent.tolist()
     return Program(
         program.frames,

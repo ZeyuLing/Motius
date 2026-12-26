@@ -21,7 +21,7 @@ def write_program(p, path):
         encoding="utf-8",
     )
     print(
-        f"frames={p.frames} knots={len(p.times)} fields={p.values.shape[1]} bindings={len(p.bindings)}"
+        f"frames={p.frames} knots={p.key_count} fields={p.values.shape[1]} bindings={len(p.bindings)}"
     )
 
 

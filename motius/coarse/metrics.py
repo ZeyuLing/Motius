@@ -63,7 +63,7 @@ def measure(local, root, curves, rig, program):
     # Stance is defined by the instruction, independent of the generated motion.
     return {
         "frames": len(root),
-        "keys": len(program.times),
+        "keys": program.key_count,
         "attach": int(attached.sum()),
         "stance": int(support.sum()),
         "excess_rate": mean(target > 0),

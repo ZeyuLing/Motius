@@ -20,7 +20,7 @@ from .project import Result, project
 def load_program(path):
     """Read either a compiled program or independent JSON tracks."""
     data = json.loads(Path(path).read_text())
-    if "values" in data:
+    if "values" in data or data.get("format") == "tracks-v1":
         p = Program.from_dict(data)
         return scene(p, data["objects"]) if data.get("objects") else p
     return Program.author(data)
