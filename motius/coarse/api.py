@@ -1,0 +1,225 @@
+"""Application interface for compiling, refining and exporting an animation."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from .adapt import bind_curves, level_for_sampling, prepare_draft
+from .edit import local_keys, sample_rotations
+from .interaction import scene
+from .kinematics import FPS, PARENT, Rig, indices, norm, quat_matrix, to_global
+from .program import Program, observed
+from .project import Result, project
+
+
+def load_program(path):
+    """Read either a compiled program or independent JSON tracks."""
+    data = json.loads(Path(path).read_text())
+    if "values" in data:
+        p = Program.from_dict(data)
+        return scene(p, data["objects"]) if data.get("objects") else p
+    return Program.author(data)
+
+
+def invert(
+    root,
+    rotations,
+    names,
+    parents,
+    offsets,
+    fps=FPS,
+    *,
+    stride=5,
+    tolerance=0.026,
+    detail=False,
+    events=(),
+):
+    """Invert one motion. Input units are metres and WXYZ quaternions or local matrices.
+
+    The source can omit fingers or insert additional leaf sites, provided
+    the 24 named body joints and their parent relationships are available.
+    Event indices refer to the 30 Hz output timeline.
+    """
+    parents = np.asarray(parents)
+    root = np.asarray(root, dtype=np.float32)
+    rotations = np.asarray(rotations, dtype=np.float32)
+    offsets = np.asarray(offsets, dtype=np.float32)
+    count = len(names)
+    n = len(root)
+    if (
+        root.shape != (n, 3)
+        or offsets.shape != (count, 3)
+        or parents.shape != (count,)
+        or not n
+        or not np.isfinite(fps)
+        or fps <= 0
+        or not np.isfinite(root).all()
+        or not np.isfinite(rotations).all()
+        or not np.isfinite(offsets).all()
+    ):
+        raise ValueError("Invalid skeleton or animation")
+    order = indices(names, parents)
+    if parents[order[0]] != -1:
+        raise ValueError("Use pelvis world transforms as the root")
+    if rotations.shape == (n, count, 4):
+        if np.max(abs(norm(rotations) - 1)) > 0.01:
+            raise ValueError("Malformed source quaternion")
+        local = quat_matrix(rotations[:, order])
+    elif rotations.shape == (n, count, 3, 3):
+        local = rotations[:, order]
+        if (
+            np.max(abs(np.linalg.det(local) - 1)) > 0.01
+            or np.max(abs(local @ np.swapaxes(local, -2, -1) - np.eye(3))) > 0.01
+        ):
+            raise ValueError("Malformed source rotation matrix")
+    else:
+        raise ValueError("Expected [T,J,4] or [T,J,3,3] rotations")
+    if abs(fps - FPS) > 1e-4 and n > 1:
+        length = max(2, 1 + round((n - 1) * FPS / fps))
+        grid = np.linspace(0, n - 1, length)
+        local = sample_rotations(local, grid)
+        root = np.stack([np.interp(grid, np.arange(n), r) for r in root.T], 1).astype(
+            np.float32
+        )
+    raw = observed(to_global(local, PARENT), root, offsets[order])
+    return Program.fit(
+        raw, stride=stride, tolerance=tolerance, detail=detail, events=events
+    )
+
+
+def read_motion(path, **options):
+    with np.load(path, allow_pickle=False) as d:
+        if "root" in d and "names" in d:
+            return invert(
+                d["root"],
+                d["local"] if "local" in d else d["q"],
+                d["names"].astype(str).tolist(),
+                d["parents"],
+                d["offsets"],
+                float(d["fps"].item()) if "fps" in d else FPS,
+                **options,
+            )
+        # Centimetre animation export with a rigid local-position channel.
+        x = d["local_pos"]
+        bones = x[0].copy()
+        if np.max(np.abs(x[:, 1:] - bones[1:])) > 0.01:
+            raise ValueError("Animated bone lengths are unsupported")
+        bones[0] = 0
+        return invert(
+            x[:, 0] * 0.01,
+            d["local_rot"],
+            d["skeleton.joint_names"].astype(str).tolist(),
+            d["skeleton.parents"],
+            bones * 0.01,
+            1.0 / float(d["frame_time"].item()),
+            **options,
+        )
+
+
+@dataclass
+class Animation:
+    program: Program
+    curves: np.ndarray
+    raw: np.ndarray
+    final: Result
+    rig: Rig
+
+    def metrics(self):
+        from .metrics import measure
+
+        def score(q, root):
+            return measure(q, root, self.curves, self.rig, self.program)
+
+        m = score(self.final.local, self.final.root)
+        if self.final.marker_error is not None:
+            m["marker_peak_mm"] = float(1000 * self.final.marker_error.max())
+            m["grip_peak_deg"] = float(np.rad2deg(self.final.angle_error.max()))
+        return {"raw": score(self.raw, self.curves[:, :3]), "final": m}
+
+    def save(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix == ".bvh":
+            from .export import bvh
+
+            return bvh(path, self.rig, self.final.local, self.final.root)
+        if path.suffix != ".npz":
+            raise ValueError("Use a .bvh or .npz destination")
+        local = self.final.local
+        xyzw = (
+            Rotation.from_matrix(local.reshape(-1, 3, 3))
+            .as_quat()
+            .reshape(len(local), 73, 4)
+        )
+        q = np.roll(xyzw, 1, axis=-1)
+        # Adjacent quaternion signs are consistent for downstream interpolation.
+        flip = np.where((q[1:] * q[:-1]).sum(-1) < 0, -1.0, 1.0)
+        q[1:] *= np.cumprod(flip, axis=0)[..., None]
+        np.savez_compressed(
+            path,
+            fps=FPS,
+            root=self.final.root,
+            local=local,
+            q=q.astype(np.float32),
+            names=self.rig.names,
+            parents=self.rig.parents,
+            offsets=self.rig.offsets,
+            positions=self.rig.positions(local, self.final.root),
+            curves=self.curves,
+            raw_local=self.raw,
+            required=self.final.required,
+            support=self.final.support,
+            goals=self.final.goals,
+            residual=self.final.residual,
+            program=json.dumps(self.program.to_dict(), ensure_ascii=False),
+        )
+
+
+def refine(
+    sampler,
+    program: Program,
+    *,
+    authored=False,
+    hip_drop=0.0,
+    fingers=None,
+    strict=True,
+    floor=True,
+    support=True,
+    soft=0.18,
+    level=None,
+    **sampling,
+):
+    """The only learned condition is computed from the executable tracks."""
+    if hip_drop and not authored:
+        raise ValueError(
+            "Use the hip offset only with the author coordinate conversion"
+        )
+    c = (
+        prepare_draft(program, hip_drop, floor=0.035 if floor else None)
+        if authored
+        else bind_curves(program)
+    )
+    normalize = authored if level is None else level
+    if normalize:
+        staged, inverse = level_for_sampling(c)
+        raw = sampler.generate(staged, **sampling)
+        raw[:, 0] = inverse @ raw[:, 0]
+    else:
+        raw = sampler.generate(c, **sampling)
+    operands = local_keys(raw, sampler.rig, fingers) if fingers else raw
+    result = project(
+        operands,
+        c,
+        sampler.rig,
+        program,
+        strict=strict,
+        auto_support=support,
+        soft=soft,
+        floor=floor,
+    )
+    return Animation(program, c, raw, result, sampler.rig)

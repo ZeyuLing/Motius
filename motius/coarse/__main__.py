@@ -1,0 +1,174 @@
+"""Convert, author, edit, or refine a 30 Hz skeletal program."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from .api import load_program, read_motion, refine
+from .edit import retime
+from .interaction import scene
+
+
+def write_program(p, path):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(
+        json.dumps(
+            p.to_dict(), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"frames={p.frames} knots={len(p.times)} fields={p.values.shape[1]} bindings={len(p.bindings)}"
+    )
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    a = actions.add_parser("invert", help="Motion NPZ to sparse, editable tracks")
+    a.add_argument("source", type=Path)
+    a.add_argument("output", type=Path)
+    a.add_argument("--detail", action="store_true")
+    a.add_argument("--stride", type=int, default=5)
+    a.add_argument("--tolerance", type=float, default=0.026)
+    a.add_argument("--events", nargs="*", type=int, default=[])
+    a = actions.add_parser(
+        "author", help="Use a local text encoder and a trained program author"
+    )
+    a.add_argument("text")
+    a.add_argument("output", type=Path)
+    a.add_argument("--encoder", required=True)
+    a.add_argument("--checkpoint", required=True)
+    a.add_argument("--device", default="cpu")
+    a.add_argument("--steps", type=int, default=24)
+    a.add_argument("--guidance", type=float, default=2.0)
+    a.add_argument("--seed", type=int, default=42)
+    a.add_argument("--frames", type=int)
+    a = actions.add_parser(
+        "compile",
+        help="Compile track JSON, attach props and optionally change the clock",
+    )
+    a.add_argument("source", type=Path)
+    a.add_argument("output", type=Path)
+    a.add_argument(
+        "--objects",
+        type=Path,
+        help="JSON list of rigid prop tracks with grip intervals",
+    )
+    a.add_argument("--frames", type=int)
+    a.add_argument(
+        "--alignment",
+        type=Path,
+        help="Monotone internal [source, destination] frame pairs",
+    )
+    a = actions.add_parser("refine", help="Write Vicon73 motion NPZ or BVH")
+    a.add_argument("source", type=Path)
+    a.add_argument("output", type=Path)
+    a.add_argument("--checkpoint", required=True)
+    a.add_argument("--device", default="cpu")
+    a.add_argument("--steps", type=int, default=8)
+    a.add_argument(
+        "--mode", choices=["joint", "history", "cached", "buffered"], default="joint"
+    )
+    a.add_argument("--window", type=int, default=128)
+    a.add_argument("--overlap", type=int, default=48)
+    a.add_argument("--seed", type=int, default=42)
+    a.add_argument(
+        "--authored",
+        action="store_true",
+        help="Prepare independently authored trajectories",
+    )
+    a.add_argument(
+        "--hip-drop",
+        type=float,
+        default=0.0,
+        help="Legacy pelvis-handle offset in metres",
+    )
+    a.add_argument("--fingers", type=Path, help="Local named quaternion key tracks")
+    a.add_argument(
+        "--objects",
+        type=Path,
+        help="JSON list of rigid prop tracks with grip intervals",
+    )
+    a.add_argument("--no-floor", action="store_true")
+    a.add_argument("--no-support", action="store_true")
+    a.add_argument(
+        "--allow-residual",
+        action="store_true",
+        help="Permit an infeasible contact and report the error",
+    )
+    a.add_argument("--metrics", type=Path)
+    a.add_argument("--bvh", type=Path, help="Also export a BVH")
+    opt = parser.parse_args()
+    if opt.action == "invert":
+        p = read_motion(
+            opt.source,
+            stride=opt.stride,
+            tolerance=opt.tolerance,
+            detail=opt.detail,
+            events=opt.events,
+        )
+    elif opt.action == "author":
+        from .author import Author
+        from .language import Encoder
+
+        encoder = Encoder(opt.encoder, opt.device)
+        writer = Author.load(opt.checkpoint, opt.device)
+        p = writer.program(
+            opt.text,
+            encoder,
+            seed=opt.seed,
+            steps=opt.steps,
+            guidance=opt.guidance,
+            frames=opt.frames,
+        )
+    else:
+        p = load_program(opt.source)
+        if opt.objects:
+            p = scene(p, json.loads(opt.objects.read_text()))
+        if opt.action == "refine":
+            from .sample import Sampler
+
+            fingers = json.loads(opt.fingers.read_text()) if opt.fingers else None
+            anim = refine(
+                Sampler.load(opt.checkpoint, opt.device),
+                p,
+                authored=opt.authored,
+                hip_drop=opt.hip_drop,
+                fingers=fingers,
+                seed=opt.seed,
+                mode=opt.mode,
+                steps=opt.steps,
+                window=opt.window,
+                overlap=opt.overlap,
+                strict=not opt.allow_residual,
+                floor=not opt.no_floor,
+                support=not opt.no_support,
+            )
+            anim.save(opt.output)
+            if opt.bvh:
+                anim.save(opt.bvh)
+            stats = anim.metrics()
+            if opt.metrics:
+                opt.metrics.parent.mkdir(exist_ok=True, parents=True)
+                opt.metrics.write_text(
+                    json.dumps(stats, indent=2, allow_nan=False) + "\n"
+                )
+            print(json.dumps(stats["final"], allow_nan=False))
+            return
+        if opt.alignment and opt.frames is None:
+            parser.error("--alignment requires --frames")
+        if opt.frames is not None:
+            p, _ = retime(
+                p,
+                opt.frames,
+                json.loads(opt.alignment.read_text()) if opt.alignment else None,
+            )
+    write_program(p, opt.output)
+
+
+if __name__ == "__main__":
+    cli()

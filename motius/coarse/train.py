@@ -1,0 +1,331 @@
+"""Train a temporal conditional flow. Also supports torchrun and single-rank CUDA graphs."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import os
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+from torch import distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+
+from .bank import FrameBank, validate
+from .engine import optimize, save_file
+from .flow import Config, MotionFlow, standardize
+from .kinematics import TIPS
+from .objective import Positions, losses, masked, training_inputs
+from .pack import atomic, encode, file_hash
+from .sample import solve
+from .space import change_state, moving
+from .weak import DraftBank, consistency
+
+
+@torch.no_grad()
+def report(net, bank, stats, fk, length, seed=16):
+    cuda = stats["cm"].is_cuda
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()] if cuda else []):
+        torch.manual_seed(seed)
+        c, gt, valid, _, _ = bank.sample(96 if cuda else 4, length, views=False)
+        c[..., 41:] = 0
+        c, frame = moving(c, net.cfg.moving_frames)
+        pred = solve(
+            net,
+            standardize(c, stats),
+            valid,
+            torch.randn_like(gt),
+            steps=6,
+            window=length,
+            overlap=length // 4,
+        )
+        pred = change_state(pred * stats["std"] + stats["mean"], frame, inverse=True)
+        diff = fk(pred) - fk(gt)
+        mm = diff.norm(dim=-1) * 1000
+        a = masked(mm.mean(-1), valid)
+        b = masked(mm[..., TIPS].mean(-1), valid)
+        c = masked(diff.diff(dim=1).norm(dim=-1).mean(-1) * 1000, valid[:, 1:])
+        return dict(
+            zip(("body_mm", "tip_mm", "velocity_mm"), torch.stack([a, b, c]).tolist())
+        )
+
+
+def train(opts):
+    rank = int(os.environ.get("RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    primary = rank == 0
+    gpu = opts.device == "cuda"
+    if gpu:
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        torch.set_float32_matmul_precision("high")
+    if world > 1:
+        if opts.graph:
+            raise ValueError("Single-device graph capture only")
+        dist.init_process_group(backend="nccl" if gpu else "gloo")
+    if opts.frames % opts.patch:
+        raise ValueError("Window must be a multiple of the patch size")
+    torch.manual_seed(opts.seed)
+    device = torch.device(opts.device)
+    out = Path(opts.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if primary and (out / "train.jsonl").exists() and not opts.resume:
+        raise FileExistsError(
+            "Use a new output directory or request an explicit resume"
+        )
+    manifest = validate(opts.index, opts.local_root, checksum=False)
+    if opts.drafts and not (opts.init or opts.resume):
+        raise ValueError("Unpaired training requires a paired reference model")
+    bank = FrameBank(
+        manifest,
+        device,
+        rank=rank,
+        world=world,
+        policy=opts.policy,
+        mixture=opts.mixture,
+    )
+    drafts = DraftBank(opts.drafts, device) if opts.drafts else None
+    inputs_sha = {
+        k: file_hash(p)
+        for k, p in (("policy", opts.policy), ("drafts", opts.drafts))
+        if p
+    }
+    val = FrameBank(manifest, device, split="valid") if primary else None
+    stats = bank.moments(opts.moving_frames)
+    cfg = Config(
+        width=opts.width,
+        depth=opts.depth,
+        patch=opts.patch,
+        head=opts.head,
+        moving_frames=opts.moving_frames,
+    )
+    net = MotionFlow(cfg).to(device)
+    ema = copy.deepcopy(net).eval().requires_grad_(False)
+    fk = Positions(bank.rig.body).to(device)
+    opt = torch.optim.AdamW(
+        net.parameters(), lr=opts.lr, betas=(0.9, 0.95), weight_decay=0.02, fused=gpu
+    )
+    index_sha = file_hash(opts.index)
+    count = sum(p.numel() for p in net.parameters())
+    if primary:
+        spec = dict(
+            **vars(opts),
+            params=count,
+            world=world,
+            index_sha=index_sha,
+            inputs_sha=inputs_sha,
+            input=manifest["summary"],
+            code=os.environ.get("CODE_SHA", "local"),
+        )
+        print(
+            "training",
+            count,
+            "parameters",
+            "cfg",
+            asdict(cfg),
+            "index",
+            index_sha,
+            flush=True,
+        )
+        atomic(out / "run.json", encode(spec))
+    torch.manual_seed(opts.seed + rank)
+    start = 0
+    if opts.resume or opts.init:
+        weights = torch.load(
+            opts.resume or opts.init, map_location=device, weights_only=True
+        )
+        if Config(**weights["config"]) != cfg:
+            raise ValueError("Checkpoint configuration differs")
+        ema.load_state_dict(weights["ema"])
+        net.load_state_dict(weights["model"] if opts.resume else weights["ema"])
+        stats = weights["stats"]
+        if opts.resume:
+            if (
+                weights["index_sha"] != index_sha
+                or weights.get("inputs_sha", {}) != inputs_sha
+            ):
+                raise ValueError("Changing training data during resume")
+            opt.load_state_dict(weights["optimizer"])
+            start = weights["step"]
+
+            def restore(key):
+                state = weights[key].cpu()
+                if state.ndim == 1:
+                    if world != 1:
+                        raise ValueError("Expected a distributed resumption checkpoint")
+                    return state
+                if len(state) != world:
+                    raise ValueError("Changing world size requires --init")
+                return state[rank]
+
+            torch.set_rng_state(restore("rng"))
+            if gpu:
+                torch.cuda.set_rng_state(restore("cuda_rng"))
+    teacher = copy.deepcopy(ema) if drafts is not None else None
+    if opts.resume and teacher is not None:
+        teacher.load_state_dict(weights["teacher"])
+    if opts.resume or opts.init:
+        del weights
+    model = (
+        DistributedDataParallel(
+            net,
+            device_ids=[device.index or torch.cuda.current_device()] if gpu else None,
+        )
+        if world > 1
+        else net
+    )
+
+    def step_loss():
+        batch = bank.sample(opts.batch, opts.frames, views=not opts.one_view)
+        inputs = training_inputs(
+            batch,
+            stats,
+            opts.detail,
+            opts.history,
+            opts.jitter,
+            opts.moving_frames,
+            opts.gravity_dropout,
+            opts.prefix_noise,
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gpu):
+            pred = model(*inputs[:5])
+        loss, logged = losses(
+            pred,
+            inputs,
+            stats,
+            fk,
+            opts.geometry,
+            opts.derivative,
+            opts.spin,
+            opts.acceleration,
+        )
+        if teacher is not None:
+            weak, fields = consistency(
+                model, teacher, drafts, stats, fk, opts.draft_batch, opts.frames
+            )
+            loss = loss + opts.weak * weak
+            logged = torch.cat((loss.detach()[None], logged[1:], fields))
+        loss.backward()
+        return logged
+
+    def gather_state(v):
+        if world == 1:
+            return v
+        part = v.to(device)
+        rows = [torch.empty_like(part) for _ in range(world)]
+        dist.all_gather(rows, part)
+        return torch.stack(rows).cpu()
+
+    def write_checkpoint(step, final=False):
+        cpu_rng = gather_state(torch.get_rng_state())
+        cuda_rng = gather_state(torch.cuda.get_rng_state()) if gpu else None
+        if not primary:
+            return
+        info = {
+            "config": asdict(cfg),
+            "ema": ema.state_dict(),
+            "rig": bank.rig.as_dict(),
+            "stats": stats,
+            "index_sha": index_sha,
+            "inputs_sha": inputs_sha,
+            "step": step,
+            "params": count,
+            "code": os.environ.get("CODE_SHA", "local"),
+        }
+        save_file(
+            out / "resume.pt",
+            dict(
+                **info,
+                model=net.state_dict(),
+                optimizer=opt.state_dict(),
+                teacher=teacher.state_dict() if teacher is not None else None,
+                rng=cpu_rng,
+                cuda_rng=cuda_rng,
+            ),
+        )
+        if final or step in opts.archive:
+            save_file(out / f"step-{step:06d}.pt", info)
+        save_file(out / "ema.pt", info)
+
+    def evaluate():
+        return report(ema, val, stats, fk, opts.frames)
+
+    names = ("loss", "pose", "hand", "position", "speed", "tips")
+    if teacher is not None:
+        names += ("weak", "endpoint", "derivative", "axis", "prior")
+    optimize(
+        opts,
+        net,
+        ema,
+        opt,
+        start,
+        step_loss,
+        evaluate,
+        write_checkpoint,
+        out,
+        names,
+        world,
+        primary,
+    )
+    if world > 1:
+        dist.destroy_process_group()
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("index")
+    parser.add_argument("out")
+    parser.add_argument("--local-root")
+    parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
+    for name, default in {
+        "width": 384,
+        "depth": 10,
+        "head": 64,
+        "patch": 2,
+        "batch": 128,
+        "frames": 128,
+        "seed": 7331,
+        "steps": 30000,
+        "warmup": 800,
+        "log_every": 100,
+        "val_every": 1000,
+        "save_every": 2500,
+    }.items():
+        parser.add_argument("--" + name.replace("_", "-"), type=int, default=default)
+    for name, default in {
+        "lr": 0.0003,
+        "ema": 0.999,
+        "geometry": 0.9,
+        "derivative": 1.2,
+        "detail": 0.45,
+        "history": 0.35,
+        "jitter": 0.09,
+        "spin": 0.0,
+        "acceleration": 0.0,
+    }.items():
+        parser.add_argument("--" + name, type=float, default=default)
+    ckpt = parser.add_mutually_exclusive_group()
+    ckpt.add_argument("--init")
+    ckpt.add_argument("--resume")
+    parser.add_argument("--moving-frames", action="store_true")
+    parser.add_argument("--prefix-noise", type=float, default=0.0)
+    parser.add_argument("--gravity-dropout", type=float, default=0.0)
+    parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--one-view", action="store_true")
+    parser.add_argument("--policy")
+    parser.add_argument("--mixture", type=float, default=0.0)
+    parser.add_argument("--drafts")
+    parser.add_argument("--draft-batch", type=int, default=24)
+    parser.add_argument("--weak", type=float, default=0.4)
+    parser.add_argument("--archive", type=int, nargs="*", default=[])
+    opts = parser.parse_args()
+    if opts.device == "cuda" and opts.graph:
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        with torch.cuda.stream(torch.cuda.Stream()):
+            train(opts)
+    else:
+        train(opts)
+
+
+if __name__ == "__main__":
+    cli()

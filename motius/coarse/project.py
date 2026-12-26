@@ -1,0 +1,461 @@
+"""Kinematic task bindings. The network never sees an annotation confidence or rig token."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.ndimage import distance_transform_edt, gaussian_filter1d, maximum_filter1d
+
+from .continuity import (
+    ease_rotation,
+    feasible_pole,
+    floor_tuck,
+    ground_hands,
+    relax_limb,
+    smooth_ends,
+    smooth_limb_twist,
+    transport_pole,
+    tuck,
+)
+from .kinematics import (
+    BASES,
+    BENDS,
+    BODY73,
+    FPS,
+    TIPS,
+    Rig,
+    fk,
+    heading,
+    norm,
+    shortest_arc,
+    to_global,
+    to_local,
+    tr,
+    unit,
+    vec,
+)
+from .program import EFFECTORS, Program, positions, sample_track
+
+
+@dataclass
+class Result:
+    root: np.ndarray
+    local: np.ndarray
+    goals: np.ndarray
+    required: np.ndarray
+    support: np.ndarray
+    residual: np.ndarray
+    marker_error: np.ndarray | None = None
+    angle_error: np.ndarray | None = None
+    grip_penetration: float = 0.0
+
+    def check(self, tolerance=0.001):
+        bad = np.argwhere(self.required & (self.residual > tolerance))
+        if len(bad):
+            frame, joint = bad[0]
+            raise ValueError(
+                f"Unreachable binding at frame {frame}, {EFFECTORS[joint]}, "
+                f"residual={self.residual[frame, joint]:.6f} m"
+            )
+        if self.marker_error is not None and self.marker_error.max() > tolerance:
+            raise ValueError("Infeasible contact marker")
+        if self.angle_error is not None and self.angle_error.max() > np.radians(0.1):
+            raise ValueError("Infeasible grip orientation")
+        if self.grip_penetration > tolerance:
+            raise ValueError("Explicit grip conflicts with the ground plane")
+        return self
+
+
+def runs(active):
+    starts, ends = np.flatnonzero(np.diff(np.r_[False, active, False])).reshape(-1, 2).T
+    return zip(starts, ends)
+
+
+def planted(tips, height=0.115, speed=0.045, duration=3):
+    """Conservative stationary ankle detection. No object trajectories are inferred."""
+    mask = np.zeros(tips.shape[:2], bool)
+    goals = tips.copy()
+    for j in (2, 3):
+        x = tips[:, j]
+        distance = norm(np.diff(x, axis=0)) * FPS
+        still = np.minimum(np.r_[np.inf, distance], np.r_[distance, np.inf]) <= speed
+        for a, b in runs(still & (x[:, 1] <= height)):
+            if b - a < duration:
+                continue
+            center = np.median(x[a:b], axis=0)
+            if norm(x[a:b] - center).max() <= 0.012:
+                goals[a:b, j] = center
+                mask[a:b, j] = True
+    return goals, mask
+
+
+def smooth(x, sigma):
+    return gaussian_filter1d(x, sigma, axis=0, mode="nearest") if sigma else x.copy()
+
+
+def fade(mask, window=6):
+    if not mask.any():
+        return np.zeros(len(mask))
+    d = distance_transform_edt(~mask)
+    u = (1 - d / (window + 1)).clip(0, 1)
+    return u * u * (3 - 2 * u)
+
+
+def _root_delta(x, bones, target, required, cap, minimum=None):
+    # The feasible pelvis translations form an intersection of balls. Use
+    # shoulder-to-wrist reach here; clavicles can rotate before the arm IK.
+    centers = target - x[:, [12, 8, 20, 16]]
+    reach = norm(bones[BENDS]) + norm(bones[TIPS])
+    reach[:2] += norm(bones[BASES[:2]])
+    # Leave slight knee flexion at an otherwise singular straight stance.
+    radius = reach - np.array([0.00005, 0.00005, 0.002, 0.002])
+    delta = np.zeros_like(x[:, 0])
+    for turn in range(24):
+        if minimum is not None:
+            delta[:, 1] = np.maximum(delta[:, 1], minimum)
+        for j in [2, 3, 0, 1]:
+            if not required[:, j].any():
+                continue
+            d = centers[:, j] - delta
+            move = np.maximum(0, norm(d) - radius[j]) * required[:, j]
+            delta += unit(d) * move[:, None]
+        delta *= np.minimum(1.0, cap / np.maximum(1e-9, norm(delta)))[:, None]
+        if turn < 12:
+            delta = smooth(delta, 1.7)
+    return delta
+
+
+def _clavicle(g, x, b, j, goal):
+    base = BASES[j]
+    shoulder = base - 1
+    a = x[:, shoulder]
+    direction = unit(goal - a)
+    v = unit(x[:, base] - a)
+    pole = v - (v * direction).sum(-1, keepdims=True) * direction
+    d = norm(goal - a)
+    arm = norm(b[base + 1]) + norm(b[base + 2]) - 0.00002
+    r = norm(b[base])
+    cosine = (d * d + r * r - arm * arm) / np.maximum(2 * d * r, 1e-9)
+    c = np.maximum((direction * v).sum(-1), cosine).clip(-1, 1)
+    out = c[:, None] * direction + np.sqrt(np.maximum(0, 1 - c * c))[:, None] * unit(
+        pole
+    )
+    g[:, shoulder] = shortest_arc(v, out) @ g[:, shoulder]
+    x[:, base] = a + vec(g[:, shoulder], b[base])
+
+
+def _two_bone(g, x, b, j, target, guide, weight, floor, continuity):
+    base, joint, tip = BASES[j], BENDS[j], TIPS[j]
+    start = x[:, base]
+    a, c = norm(b[joint]), norm(b[tip])
+    raw = norm(target - start)
+    d = np.clip(raw, abs(a - c) + 0.00001, a + c - 0.00001)
+    direction = unit(target - start)
+    direction = np.where((raw < 0.000001)[:, None], unit(x[:, tip] - start), direction)
+    old = vec(g[:, base], b[joint])
+    # Near straight legs, use neighbouring bend directions rather than
+    # allowing a tiny angular error to flip the elbow or knee by 180 degrees.
+    prior = old - (old * direction).sum(-1, keepdims=True) * direction
+    hint = guide - (guide * direction).sum(-1, keepdims=True) * direction
+    # A weighted Euclidean average of two opposite, different-length poles
+    # can cross zero although both directions are smooth. Blend unit poles.
+    # The model already observes bend tracks. Do not override its branch
+    # choice when the supplied pole is on the far side of the limb.
+    has_hint = (weight > 0) & (norm(hint) > 0.008)[:, None]
+    mixture = unit(prior) * (1 - weight) + unit(hint) * weight
+    pole = np.where(has_hint, unit(mixture) * norm(hint)[:, None], prior)
+    length = norm(pole)
+    blended = smooth(unit(pole) * np.minimum(1, length[:, None] / 0.03), 1.25)
+    strength = np.clip(1 - length[:, None] / 0.1, 0, 1)
+    pole = unit(pole) * (1 - strength) + blended * strength
+    pole -= (pole * direction).sum(-1, keepdims=True) * direction
+    fallback = np.cross(direction, np.eye(3)[np.argmin(abs(direction), -1)])
+    pole = unit(np.where((norm(pole) < 1e-7)[:, None], fallback, pole))
+    if continuity:
+        pole = transport_pole(pole, direction)
+    u = (d * d + a * a - c * c) / (2 * d)
+    height = np.sqrt(np.maximum(0, a * a - u * u))
+    if floor:
+        center = start + u[:, None] * direction
+        pole = feasible_pole(pole, direction, center, height, x[:, joint])
+    first = direction * u[:, None] + pole * height[:, None]
+    second = direction * d[:, None] - first
+    g[:, base] = shortest_arc(old, first) @ g[:, base]
+    g[:, joint] = shortest_arc(vec(g[:, joint], b[tip]), second) @ g[:, joint]
+
+
+def corrective_weight(current, goal, base, length):
+    """Limit large *avoidable* excursions in the endpoint residual.
+
+    An unreachable goal cannot be evidence of a discontinuous prediction.
+    Subtract the distance to the reach envelope before detecting outliers.
+    Spread the response over neighboring frames, keeping ordinary changes free.
+    """
+    radius = norm(goal - base)
+    excess = np.maximum(0.0, radius - length)
+    avoidable = np.maximum(0.0, norm(current - goal) - excess)
+    if avoidable.max() < 0.033:
+        return np.zeros(len(current))
+    # Detect a local failure, not a smooth deviation from an imperfect sketch.
+    residual = current - goal
+    impulse = norm(residual - smooth(residual, 2.0))
+    peak = np.minimum(avoidable, 2.5 * impulse)
+    gate = np.clip((peak - 0.033) / 0.08, 0.0, 1.0)
+    gate = gate * gate * (3.0 - 2.0 * gate)
+    return 0.93 * smooth(maximum_filter1d(gate, 5, mode="nearest"), 1.15)
+
+
+def _above_plane(start, vector, clearance=0.002):
+    axis = unit(vector)
+    extent = np.maximum(norm(vector), 1e-8)
+    y = np.maximum(axis[:, 1], (clearance - start[:, 1]) / extent).clip(-1.0, 1.0)
+    out = axis.copy()
+    horizontal = unit(axis[:, ::2])
+    horizontal[norm(horizontal) < 0.5] = (0.0, 1.0)
+    out[:, ::2] = horizontal * np.sqrt(np.maximum(0.0, 1.0 - y * y))[:, None]
+    out[:, 1] = y
+    return shortest_arc(axis, out)
+
+
+def _stable_chain(reference, adjusted, rig, altered):
+    """Use an adjusted chain only if contact, speed and smoothness are protected.
+
+    Whole-chain selection keeps constant bone lengths and never switches
+    between IK branches midway through a swing. The four chains share the
+    same root and trunk, so each decision is independent.
+    """
+    if not np.array_equal(reference.root, adjusted.root):
+        raise ValueError("Expected the same root for the two projections")
+    a, b = reference.local, adjusted.local
+    pa = rig.positions(a, reference.root)
+    pb = rig.positions(b, adjusted.root)
+    chains = ((36, 40), (9, 13), (68, 72), (63, 67))
+
+    def costs(v, xyz, lo, hi):
+        r = v[:, lo:hi]
+        cosine = (np.sum(r[1:] * r[:-1], axis=(-1, -2)) - 1) * 0.5
+        smooth = norm(np.diff(xyz[:, lo:hi], n=3, axis=0)).sum()
+        return np.arccos(cosine.clip(-1, 1)).max(initial=0), smooth
+
+    for j in altered:
+        lo, hi = chains[j]
+        end = (63, 36, 73, 68)[j]
+        av, aj = costs(a, pa, lo, hi)
+        bv, bj = costs(b, pb, lo, hi)
+        worse = (
+            bv > av + 1e-4
+            or bj > aj + 1.0e-5
+            or adjusted.residual[:, j].mean() > reference.residual[:, j].mean() + 1e-7
+            or pb[:, lo:end, 1].min() < min(0.0, pa[:, lo:end, 1].min()) - 1e-6
+        )
+        if worse:
+            b[:, lo:hi] = a[:, lo:hi]
+            adjusted.residual[:, j] = reference.residual[:, j]
+    return adjusted
+
+
+def project(
+    local,
+    curves,
+    rig: Rig,
+    program: Program | None = None,
+    *,
+    auto_support=True,
+    root_limit=0.14,
+    soft=0.18,
+    floor=True,
+    strict=False,
+    frozen_upper=False,
+    continuity=True,
+    guard=True,
+):
+    """Resolve only executable constraints exactly; leave ordinary trajectory points soft.
+
+    The result carries a residual for every frame. strict=True rejects violations
+    instead of stretching bones or silently moving a prescribed contact.
+    """
+    if not 0 <= soft <= 1 or root_limit < 0:
+        raise ValueError("Invalid projection parameters")
+    n = len(curves)
+    if local.shape != (n, 73, 3, 3) or (program is not None and n != program.frames):
+        raise ValueError("Inconsistent articulated timeline")
+    original = local[:, BODY73].astype(np.float64)
+    g = to_global(original)
+    root = curves[:, :3].astype(np.float64)
+    b = rig.body.astype(np.float64)
+    x = fk(g, b, root)
+    intended = positions(curves).astype(np.float64)
+    goals, support = (
+        planted(intended) if auto_support else (intended.copy(), np.zeros((n, 4), bool))
+    )
+    required = np.zeros_like(support)
+    relative = np.zeros_like(support)
+    if program is not None:
+        for bind in program.bindings:
+            j = EFFECTORS.index(bind["joint"])
+            span = slice(bind["start"], bind["end"] + 1)
+            required[span, j] = True
+            relative[span, j] = bind.get("space", "world") == "actor"
+            support[span, j] = False
+            goals[span, j] = intended[span, j]
+    if frozen_upper and required[:, :2].any():
+        raise ValueError("Cannot bind wrists and freeze upper body simultaneously")
+    hard = required | support
+    pinned = hard & ~relative
+    minimum = None
+    if floor:
+        if not frozen_upper:
+            tuck(g, x, rig, curves[:, 33:39].any(-1))
+            floor_tuck(g, x, rig, curves[:, 33:39].any(-1), root_limit)
+        crown = x[:, 7] + vec(g[:, 7], rig.offsets[8])
+        low = np.minimum(x[:, [*range(10), 12, 13, 16, 20], 1].min(1), crown[:, 1])
+        if low.min() < 0.009:
+            need = np.maximum(0.0, 0.009 - low)
+            minimum = np.maximum(need, smooth(need, 2.0)) - np.maximum(0.0, low - 0.009)
+    delta = _root_delta(x, b, goals, pinned, root_limit, minimum)
+    # Spread necessary contact corrections into nearby free frames.
+    active = pinned.any(-1)
+    if minimum is not None:
+        active |= minimum > 0.0
+    if active.any():
+        near = distance_transform_edt(
+            ~active, return_distances=False, return_indices=True
+        )[0]
+        extra = delta[near] * fade(active)[:, None]
+        delta[~active] = extra[~active]
+    root += delta
+    x += delta[:, None]
+    goals += delta[:, None] * relative[..., None]
+    auth = heading(curves[:, 3].astype(float))
+    guides = curves[:, 21:33].reshape(n, 4, 3)
+    altered = []
+    for j in range(4):
+        if frozen_upper and j < 2:
+            continue
+        if soft == 0.0 and not hard[:, j].any() and (j < 2 or not floor):
+            continue
+        tip = TIPS[j]
+        w = soft + (1 - soft) * fade(hard[:, j])
+        if soft and continuity and guard:
+            length = norm(b[BENDS[j]]) + norm(b[tip])
+            adjust = corrective_weight(x[:, tip], goals[:, j], x[:, BASES[j]], length)
+            if np.any(adjust * (1 - w) > 1e-6):
+                altered.append(j)
+                w += (1 - w) * adjust
+        target = x[:, tip] + w[:, None] * (goals[:, j] - x[:, tip])
+        if floor:
+            target[:, 1] = np.where(
+                hard[:, j], target[:, 1], np.maximum(target[:, 1], 0.043)
+            )
+        if j < 2:
+            _clavicle(g, x, b, j, target)
+        guide = root + vec(auth, guides[:, j]) - x[:, BASES[j]]
+        use = 0.20 * (norm(guides[:, j]) > 0)[:, None]
+        _two_bone(g, x, b, j, target, guide, use, floor, continuity)
+    if continuity and (soft or hard.any() or floor):
+        smooth_limb_twist(g, b, frozen_upper)
+        smooth_ends(g, curves, frozen_upper)
+        for base in BASES[2:] if frozen_upper else BASES:
+            relax_limb(g, b, base, x[:, base, 1], 0.002 if floor else None)
+    from .interaction import align, controls, errors
+
+    locked, orientations, _ = controls(program, curves)
+    if locked.any():
+        align(g, locked, orientations)
+    if floor:
+        actual = fk(g, b, root)
+        if not frozen_upper:
+            ground_hands(g, rig, local, actual, continuity=continuity, locked=locked)
+        for foot in TIPS[2:]:
+            # Keep the whole foot on or above the plane without changing its
+            # length. Toe end-sites extend beyond the toe-base joint.
+            ankle = actual[:, foot]
+            toe_end = 67 if foot == 18 else 72
+            use = 57 if foot == 22 else 63
+            free = not curves[:, use - 6 : use].any()
+            lower = g[:, foot - 1]
+            for i in range(12 if continuity and free else 1):
+                if i:
+                    # Projection into the ground half-space can introduce
+                    # an azimuth flip when the foot points straight down.
+                    ankle_rot = tr(lower) @ g[:, foot]
+                    toe_rot = tr(g[:, foot]) @ g[:, foot + 1]
+                    rr = ease_rotation(ankle_rot, 43.0)
+                    rt = ease_rotation(toe_rot, 38.0)
+                    if np.max(abs(rr - ankle_rot)) + np.max(abs(rt - toe_rot)) < 0.001:
+                        break
+                    g[:, foot] = lower @ rr
+                    g[:, foot + 1] = g[:, foot] @ rt
+                toe = vec(g[:, foot], b[foot + 1])
+                tip = vec(g[:, foot + 1], rig.offsets[toe_end])
+                pitch = _above_plane(ankle, toe)
+                pitch[locked[:, TIPS.index(foot)]] = np.eye(3)
+                toe = vec(pitch, toe)
+                tip = vec(pitch, tip)
+                curl = _above_plane(ankle + toe, tip)
+                g[:, foot] = pitch @ g[:, foot]
+                g[:, foot + 1] = curl @ pitch @ g[:, foot + 1]
+    result = local.copy()
+    result[:, BODY73] = to_local(g)
+    if frozen_upper:
+        result[:, BODY73[:16]] = local[:, BODY73[:16]]
+    final = fk(to_global(result[:, BODY73]), b, root)
+    residual = norm(final[:, TIPS] - goals)
+    if not np.isfinite(residual).all():
+        raise ValueError("Invalid projected trajectory")
+    output = Result(root, result, goals, required, support, residual)
+    if altered:
+        reference = project(
+            local,
+            curves,
+            rig,
+            program,
+            auto_support=auto_support,
+            root_limit=root_limit,
+            soft=soft,
+            floor=floor,
+            frozen_upper=frozen_upper,
+            continuity=continuity,
+            guard=False,
+        )
+        output = _stable_chain(reference, output, rig, altered)
+    if locked.any():
+        output.marker_error, output.angle_error = errors(output, rig, curves, program)
+        if floor:
+            xyz = rig.positions(output.local, root)
+            for j, (lo, hi) in enumerate(((39, 63), (12, 36), (70, 73), (65, 68))):
+                low = xyz[locked[:, j], lo:hi, 1].min(initial=0.0)
+                output.grip_penetration = max(output.grip_penetration, -float(low))
+    return output.check() if strict else output
+
+
+def bind_object(program, joint, start, end, translations, local_point, rotations=None):
+    """Attach a task-space point to the pose track of a prop. All units are metres."""
+    time = np.arange(start, end + 1)
+    target = sample_track(translations, time)
+    if rotations is not None:
+        from scipy.spatial.transform import Rotation, Slerp
+
+        q = np.asarray(rotations, dtype=float)
+        r = Rotation.from_quat(q[:, 1:])
+        if len(q) > 1:
+            r = Slerp(q[:, 0], r)(np.clip(time, q[0, 0], q[-1, 0]))
+        target += r.apply(local_point)
+    else:
+        target += np.asarray(local_point)
+    binding = {
+        "joint": joint,
+        "start": start,
+        "end": end,
+        "space": "world",
+        "track": np.column_stack((time, target)).tolist(),
+    }
+    return Program(
+        program.frames,
+        program.times,
+        program.values,
+        [*program.bindings, binding],
+        sorted(set(program.events) | {start, end}),
+        program.chart,
+    )

@@ -1,0 +1,97 @@
+# Executable skeletal tracks and conditional motion flow
+
+Run these commands from an installed Motius checkout with PyTorch 2.6 or later, NumPy and SciPy. Caption encoding also uses a local embedding model and its Transformers tokenizer. The core flow has no language-model dependency. Training data and checkpoints are supplied separately.
+
+## Program contract
+
+The world is Y-up, +Z forward, in metres at 30 fps. Frame numbers start at zero. An author can emit independent key tracks, with one key for a constant channel. Positive X is the actor's left at zero yaw. Each XYZ key has the form `[frame,x,y,z]`. Angle tracks use degrees in author JSON and radians in a compiled program. Turns are unwrapped.
+
+```json
+{
+  "frames": 61,
+  "root": [[0,0,0.86,0],[30,0,0.79,0.03],[60,0,0.86,0]],
+  "body": [[0,0,3,0],[30,5,14,12],[60,0,3,0]],
+  "arms": [
+    [[0,0.27,0.02,0.22],[30,0.25,0.24,0.42],[60,0.27,0.02,0.22]],
+    [[0,-0.27,0.02,0.22],[30,-0.25,0.24,0.42],[60,-0.27,0.02,0.22]]
+  ],
+  "feet": [[[0,0.12,0.076,0]],[[0,-0.12,0.076,0]]],
+  "events": [30]
+}
+```
+
+* `root` is the hip-centred world trajectory. `body` contains yaw, chest pitch and chest twist relative to yaw. Optional `tilt` contains pelvis pitch, chest lean and pelvis lean.
+* `arms` contains left and right wrist positions relative to the hip centre in the yaw frame. `feet` contains left and right **ankle** positions in world space.
+* `detail` can add individual yaw-local elbow and knee keys named `Lelbow`, `Relbow`, `Lknee` and `Rknee`. Orientation tracks named `head`, `Lhand`, `Rhand`, `Lfoot` and `Rfoot` have a frame index followed by the Z and X columns of the yaw-local joint rotation.
+* `events` preserve temporal knots. A spatial lock requires an actual binding. Each binding has a joint, inclusive start and end frames, an XYZ track and an optional space of `world` or `actor`. A named intention by itself defines no spatial target.
+* A rigid object has translation keys, optional rotation keys in XYZW order and a list of grips. Each grip specifies `joint`, `start`, `end`, the socket `point` in object coordinates and optionally `grip` (the joint quaternion in object coordinates) and `offset` (the contact point in joint coordinates). A nonzero offset requires an orientation. For rigid two-handed interaction both grips share the same object track. The compiler bakes the transforms into bindings. Keep the original object specification to edit the scene itself.
+* Compiled JSON stores `frames`, `times`, `values`, `bindings`, `events` and the interpolation chart. Each knot has 21 core values or 63 with details. Curve execution always gives `[T,63]`. Finger controls, when supplied, are separate named tracks of local XYZW keys executed on the output joints. The 73-joint target has no expression blendshapes.
+
+## Inference and editing
+
+```bash
+python -m motius.coarse compile tracks.json program.json
+python -m motius.coarse refine program.json take.npz --checkpoint ema.pt --authored --bvh take.bvh --metrics check.json
+python -m motius.coarse invert take.npz from_clip.json --detail --events 30
+python -m motius.coarse compile from_clip.json retimed.json --frames 91
+python -m motius.coarse refine retimed.json retimed.bvh --checkpoint ema.pt --device cuda
+```
+
+Use `--authored` for independently written drafts. The legacy pelvis handle conversion is explicit via `--hip-drop`. Inversion accepts NPZ archives containing `root[T,3]`, `local[T,J,3,3]` or `q[T,J,4]` (WXYZ), `parents[J]`, `names[J]`, rigid `offsets[J,3]` and optionally `fps`. The named body hierarchy must match `kinematics.BODY`. The BVH export uses centimetres. NPZ export includes the raw prediction and the resolved animation so the effects of projection can be audited independently.
+
+For a generated draft, pass a matching text encoder and program-author checkpoint.
+
+```bash
+python -m motius.coarse author "Jump and turn before landing" draft.json --encoder ./encoder --checkpoint author/ema.pt --device cuda
+python -m motius.coarse refine draft.json motion.npz --checkpoint refiner/ema.pt --authored
+```
+
+`edit.walk_edit` composes a lower-body program with a timed upper-body performance and supports an exact articulated layer copy. `edit.retime` maps internal event pairs and contact intervals. `edit.retarget` supports fixed world handles and explicitly movable props. Infeasible explicit locks raise on strict export. Use `--allow-residual` to inspect violations. Floor checks evaluate skeletal points. They provide no guarantee about a skinned mesh.
+
+## Learned interface
+
+| Quantity | Shape | Role |
+|---|---|---|
+| Executed tracks | B × T × 63 | Root, two frames, wrists and ankles, optional detail |
+| Network condition | B × T × 83 | Root height and velocity, turn rate, two orientation frames, relative endpoints, their velocities and 42 optional entries |
+| Flow state | B × T × 438 | 24 body rotations in a common frame, 49 additional local rotations, six scalars each |
+| Temporal input | B × ceil(T/2) × 458 | Pairs of 144 body values, 83 observations, padding and generated-history status |
+| Shared context | B × 166 | Program mean and standard deviation |
+| Time and hidden state | B and B × ceil(T/2) × D | Flow time and attention sequence |
+| Auxiliary readout input | B × ceil(T/2) × 588 | Extra noisy channels, one-way readout from the shared trunk |
+
+The temporal patch size defaults to two. The fixed skeleton enters forward kinematics and export. Learned inputs are derived from the tracks and the current diffusion state. A straight flow path uses endpoint regression, optional geometric losses and masked supervision on clips with real additional joints. Body-only datasets cannot teach the missing hand motion. Supply full-rotation data for that branch.
+
+For offline inference, `joint` shares one noisy state and blends window predictions before each integration step. `Sampler.stream` accepts an iterator of dense program chunks and returns finalized local rotation chunks. The default `cached` mode carries the previous overlap's predictions at each noise level. A 128-frame window reads one extra derivative frame, releases 104 frames initially and typically advances by 80. Streamed rotations precede the global contact solve. Pass an identical noise array to compare the buffered and incremental implementations.
+
+## Preparing data and training
+
+A shard recipe is a JSON list of entries with `name`, `path`, `split` and `limit`. The packer expects the project's WIDS motion shards with numeric animation and caption fields. A zero limit selects the full split. Keep local storage separate from persistent training output.
+
+```bash
+python -m motius.coarse.pack plan recipe.json plan.json
+python -m motius.coarse.pack sync plan.json local/cache ready.json
+python -m motius.coarse.prepare ready.json local/bank local/index.json
+python -m motius.coarse.bank local/index.json local/bank
+python -m motius.coarse.train local/index.json refiner --local-root local/bank --moving-frames --width 512 --depth 14 --steps 60000 --lr .00022 --spin .4 --acceleration 1.15 --gravity-dropout .08 --prefix-noise .075 --graph
+python -m motius.coarse.evaluate local/index.json evaluation baseline=refiner/ema.pt
+python -m motius.coarse.socket_eval local/index.json refiner/ema.pt sockets.json
+```
+
+With no full-body example, supply the canonical output rig JSON using `prepare --rig-file`. The bank is sharded by rank and stored in device memory. Use `torchrun` without `--graph` for distributed training. The graph option targets a single CUDA device. Resume with `--resume run/resume.pt` on the same inputs. Initialize a new run with `--init run/ema.pt`.
+
+## Matching the author distribution
+
+```bash
+python -m motius.coarse.captions local/index.json local/captions
+python -m motius.coarse.language local/captions ./encoder local/text
+python -m motius.coarse.sketch local/index.json local/captions local/sketch
+python -m motius.coarse.author local/text local/sketch author --graph
+python -m motius.coarse.rollout draw local/text/train.npz author/ema.pt local/samples/train.npz --brief .4
+python -m motius.coarse.rollout compile local/samples/train.npz local/render --diagnostic
+python -m motius.coarse.train local/index.json adapted --init refiner/ema.pt --moving-frames --width 512 --depth 14 --steps 5000 --lr .00004 --drafts local/render/train.npz --weak .4
+```
+
+The author is optional. To use external drafts directly, prepare a JSON mapping from unique prompt IDs to compiled programs and run `python -m motius.coarse.weak drafts.json local/drafts.npz`. Keep every related prompt and asset on the same side of each split.
+
+Paired supervision comes from a motion and its own inverse program. Independently generated drafts receive supervision on observable task coordinates, with the paired model as a soft reference for unconstrained rotations. Never use a different performance as a framewise label for a text-generated draft. The alternative retrieval path in `match` and `policy` follows the selected program's own fine label. Empirical distribution checks remain necessary when changing prompts, authors, guidance or decoding settings.
