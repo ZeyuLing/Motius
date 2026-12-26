@@ -148,3 +148,9 @@ torchrun --standalone --nproc-per-node=2 -m motius.coarse.train local/index.json
 ```
 
 Restore at the same logical local paths on each training host. The replica verifies every part and reuses existing files only after size and hash checks. Batch size is per rank. The motion bank is partitioned by shard. Each rank samples its own subset. The validation bank is held on rank zero. To exercise restart, add `--stop-at 500` to the initial command. Then repeat the command with that option replaced by `--resume large/resume.pt`. Use the same world size, bank, training options and auxiliary data.
+
+### Box contact and proportions
+
+An optional `box` on a scene object gives its full XYZ dimensions in metres. The flat-palm solver supports one oriented box and one or two hand sockets at a time. Set the point on a face and the local wrist offset toward the plane. For example, for a level box of dimensions `[0.4,0.28,0.3]`, the left socket can use `point=[0.2,0,0]`, `grip=[0,0,0,1]` and `offset=[-0.018,0,0.075]`. Mirror the X coordinates for the right socket. An ordinary point binding alone supplies no prop volume. The scene operation preserves the entire carrier trajectory through temporal edits. It checks segment intersections, fingertip positions and floor clearance at sample times. It does not check continuous-time collision, force closure or skin geometry.
+
+Use `edit.retarget(source, curves, program, original, target)` for a fixed world path. With explicit permission to translate the prop, add `movable=True, world_pins=[66]` to retain frame 66. The operation returns both the motion and the shared translation to apply to the prop. A box resting on the floor remains pinned there. An unreachable or colliding configuration fails strict export. Specifying a whole hand animation and a flat palm pose simultaneously raises an error.

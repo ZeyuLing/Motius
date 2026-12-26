@@ -52,6 +52,7 @@ def bind_socket(
     *,
     grip=None,
     offset=(0.0, 0.0, 0.0),
+    box=None,
 ):
     """Bind a point on the effector to a point on a prop, optionally fixing its orientation.
 
@@ -79,6 +80,8 @@ def bind_socket(
         "space": "world",
         "track": np.asarray(translations, float).tolist(),
     }
+    if box is not None:
+        binding["box"] = np.asarray(box, dtype=float).tolist()
     if np.any(p):
         binding.update(point=p.tolist(), carrier=pose.tolist())
     if grip is not None:
@@ -103,11 +106,14 @@ def bind_socket(
 def scene(program: Program, objects):
     """Each prop is one independent rigid animation with zero or more sockets."""
     for obj in objects:
+        if "box" in obj and not obj.get("grips"):
+            raise ValueError("A box needs palm sockets")
         for handle in obj.get("grips", []):
             program = bind_socket(
                 program,
                 translations=obj["translation"],
                 rotations=obj.get("rotation"),
+                box=obj.get("box"),
                 **handle,
             )
     return program

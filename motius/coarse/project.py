@@ -49,6 +49,7 @@ class Result:
     marker_error: np.ndarray | None = None
     angle_error: np.ndarray | None = None
     grip_penetration: float = 0.0
+    surface_hits: int = 0
 
     def check(self, tolerance=0.001):
         bad = np.argwhere(self.required & (self.residual > tolerance))
@@ -62,6 +63,8 @@ class Result:
             raise ValueError("Infeasible contact marker")
         if self.angle_error is not None and self.angle_error.max() > np.radians(0.1):
             raise ValueError("Infeasible grip orientation")
+        if self.surface_hits:
+            raise ValueError(f"Unresolved surface collisions ({self.surface_hits})")
         if self.grip_penetration > tolerance:
             raise ValueError("Explicit grip conflicts with the ground plane")
         return self
@@ -274,6 +277,7 @@ def project(
     continuity=True,
     guard=True,
     frozen_digits=False,
+    prop_offset=None,
 ):
     """Resolve only executable constraints exactly; leave ordinary trajectory points soft.
 
@@ -482,10 +486,10 @@ def project(
             continuity=continuity,
             guard=False,
             frozen_digits=frozen_digits,
+            prop_offset=prop_offset,
         )
         output = _stable_chain(reference, output, rig, altered)
     if locked.any():
-        output.marker_error, output.angle_error = errors(output, rig, curves, program)
         if floor and not frozen_digits and not frozen_upper and locked[:, :2].any():
             from .clearance import clear_digits
 
@@ -496,10 +500,26 @@ def project(
             from .grasp import close_hands
 
             close_hands(output.local, rig, program.bindings)
+        if any("box" in b for b in program.bindings):
+            from .surface import geometry, solve
+
+            if frozen_digits or frozen_upper:
+                raise ValueError("Locked finger tracks conflict with box palm controls")
+            box = geometry(program, prop_offset)
+            output.local, output.surface_hits = solve(
+                rig, output.local, output.root, box, floor
+            )
+            final = rig.positions(output.local, output.root)[:, BODY73]
+            output.residual = norm(final[:, TIPS] - output.goals)
+            if floor:
+                output.grip_penetration = max(0.0, -float(box.gap.min()))
+        output.marker_error, output.angle_error = errors(output, rig, curves, program)
         if floor:
-            xyz = rig.positions(output.local, root)
+            xyz = rig.positions(output.local, output.root)
             marker = final[:, TIPS] + vec(orientations, points)
-            output.grip_penetration = -float(marker[locked, 1].min(initial=0.0))
+            output.grip_penetration = max(
+                output.grip_penetration, -float(marker[locked, 1].min(initial=0.0))
+            )
             for j, (lo, hi) in enumerate(((39, 63), (12, 36), (70, 73), (65, 68))):
                 low = xyz[locked[:, j], lo:hi, 1].min(initial=0.0)
                 output.grip_penetration = max(output.grip_penetration, -float(low))

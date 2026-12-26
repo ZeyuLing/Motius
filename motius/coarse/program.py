@@ -274,6 +274,11 @@ class Program:
                 if "orientation" in b:
                     orientation(b["orientation"], [b["start"]])
 
+        if any("box" in b for b in self.bindings):
+            from .surface import geometry
+
+            geometry(self)
+
     @classmethod
     def fit(
         cls,

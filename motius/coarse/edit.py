@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
-from .adapt import constraints
+from .adapt import constraints, fair
 from .kinematics import Rig, heading, tr, vec
 from .program import (
     TRACK_WIDTH,
@@ -76,9 +76,10 @@ def retime(program: Program, frames, alignment=None):
     for b in program.bindings:
         points = np.asarray(b["track"], float)
         duration = slice(update(b["start"]), update(b["end"]) + 1)
-        new_keys = np.arange(frames)[duration]
+        interval = slice(None) if "box" in b else duration
+        new_keys = np.arange(frames)[interval]
         chart = program.chart if b.get("space", "world") == "world" else 0.0
-        query = old[duration]
+        query = old[interval]
         xyz = sample_track(points, query, chart=chart)
         revised = dict(
             b,
@@ -269,6 +270,7 @@ def retarget(
     target: Rig,
     *,
     movable=False,
+    world_pins=(),
     strict=True,
     root_limit=0.14,
     balance=True,
@@ -280,6 +282,7 @@ def retarget(
     the least-squares common displacement of its handles for the same pose on
     the target body. This preserves the rigid grip and original clock. A fixed
     world constraint is never silently converted into a movable one.
+    world_pins fixes the prop in world space at specific frames even when movable.
     The optional posture adjustment and final reach solver have separate
     translation budgets, balance_limit and root_limit, respectively.
     """
@@ -304,15 +307,32 @@ def retarget(
     grip = world[:, :2]
     # Projection to a common translation minimizes sum of squared wrist corrections.
     translation = np.zeros((n, 3))
+    pinned = np.zeros(n, bool)
+    for t in world_pins:
+        if not isinstance(t, (int, np.integer)) or not 0 <= t < n:
+            raise ValueError("World pins must be frame indices")
+        pinned[t] = True
     if movable and grip.any():
         indices = np.flatnonzero(grip.any(1))
         d = ((y[:, [39, 12]] - desired[:, :2]) * grip[..., None]).sum(1)
         d /= np.maximum(1, grip.sum(1))[:, None]
         translation = interpolate(indices, d[indices], np.arange(n))
+        from .surface import geometry
+
+        box = geometry(program)
+        if box is not None:
+            # A crate resting on the floor stays there. No box may pass
+            # through that plane, including during approach and release.
+            pinned |= box.gap <= 0.0005
+        if pinned.any():
+            translation = fair(translation, np.zeros_like(translation), pinned, 240.0)
+            translation[pinned] = 0.0
+        if box is not None:
+            translation[:, 1] = np.maximum(translation[:, 1], -np.maximum(0.0, box.gap))
         desired[:, :2] += translation[:, None]
     if min(root_limit, balance_limit) < 0:
         raise ValueError("Invalid pelvis displacement budget")
-    if balance and not movable and grip.any():
+    if balance and (not movable or pinned.any()) and grip.any():
         importance = (world | source.support).astype(float)
         offset = share_correction(y, desired, importance)
         offset *= np.minimum(
@@ -332,6 +352,13 @@ def retarget(
     # Keep explicit contacts exact. The wrist tracks outside contact may follow
     # the performer, and unplanted feet may reflect the new leg length.
     result = project(
-        source.local, c, target, program, root_limit=root_limit, soft=0.0, strict=strict
+        source.local,
+        c,
+        target,
+        program,
+        root_limit=root_limit,
+        soft=0.0,
+        strict=strict,
+        prop_offset=translation,
     )
     return result, translation
