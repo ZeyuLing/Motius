@@ -65,25 +65,30 @@ def bind_socket(
         or not 0 <= start <= end < program.frames
     ):
         raise ValueError("Invalid socket timing or effector")
-    time = np.arange(start, end + 1)
     p = np.asarray(point, float)
     if p.shape != (3,) or not np.isfinite(p).all():
         raise ValueError("Invalid socket location")
-    r = orientation(rotations if rotations is not None else [[start, 0, 0, 0, 1]], time)
-    xyz = sample_track(translations, time) + vec(r, p)
+    # Keep a shared origin and a local point. Interpolating already-offset
+    # world paths separately shortens a rigid bar during timing edits.
+    pose = np.asarray([[0, 0, 0, 0, 1]] if rotations is None else rotations, float)
+    orientation(pose, [start])
     binding = {
         "joint": joint,
         "start": int(start),
         "end": int(end),
         "space": "world",
-        "track": np.column_stack((time, xyz)).tolist(),
+        "track": np.asarray(translations, float).tolist(),
     }
+    if np.any(p):
+        binding.update(point=p.tolist(), carrier=pose.tolist())
     if grip is not None:
         q = np.asarray(grip, float)
         if q.shape != (4,):
             raise ValueError("Expected one local grip quaternion")
         binding["orientation"] = rotation_track(
-            time, r @ Rotation.from_quat(q).as_matrix()
+            pose[:, 0],
+            Rotation.from_quat(pose[:, 1:]).as_matrix()
+            @ Rotation.from_quat(q).as_matrix(),
         )
     if np.any(offset):
         binding["marker"] = np.asarray(offset, float).tolist()
@@ -113,6 +118,8 @@ def execute(bind, t, yaw, v, index, chart=0.0):
     point = sample_track(
         bind["track"], t, chart=chart if bind.get("space", "world") == "world" else 0.0
     )
+    if "point" in bind:
+        point += vec(orientation(bind["carrier"], t), np.asarray(bind["point"]))
     if "orientation" not in bind:
         return point
     r = orientation(bind["orientation"], t)

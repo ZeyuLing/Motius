@@ -64,6 +64,23 @@ def validate(index, local_root=None, checksum=True):
     return manifest
 
 
+def domain_weights(duration, tags, count, balance=0.25):
+    """Sample clips by length while tempering the total mass of each source.
+
+    A value of zero keeps original mass. A value of one gives equal total
+    sampling probability to each represented source on this rank.
+    """
+    if not 0 <= balance <= 1 or count < 1:
+        raise ValueError("Expected a nonnegative source balance up to one")
+    if duration.ndim != 1 or tags.shape != duration.shape or not len(duration):
+        raise ValueError("Pass aligned source IDs and durations")
+    if not torch.isfinite(duration).all() or duration.min() <= 0:
+        raise ValueError("Invalid clip length")
+    corpus = duration.new_zeros(count).scatter_add_(0, tags, duration)
+    weight = duration / corpus[tags].pow(balance)
+    return weight.double() / weight.double().sum()
+
+
 class FrameBank:
     """Keep half-precision features resident on the trainer's device.
 
@@ -72,7 +89,15 @@ class FrameBank:
     """
 
     def __init__(
-        self, manifest, device, split="train", rank=0, world=1, policy=None, mixture=0.0
+        self,
+        manifest,
+        device,
+        split="train",
+        rank=0,
+        world=1,
+        policy=None,
+        mixture=0.0,
+        balance=0.25,
     ):
         self.device = device
         self.rig = Rig(**manifest["rig"])
@@ -83,6 +108,8 @@ class FrameBank:
             if i % world == rank and any(c["split"] == split for c in s["clips"])
         ]
         selected = [[c for c in s["clips"] if c["split"] == split] for s in shards]
+        self.keys = [c["key"] for group in selected for c in group]
+        self.sharded = world > 1
         total = sum(c["size"] for group in selected for c in group)
         extra_count = sum(c["size"] for group in selected for c in group if c["full"])
         if not total:
@@ -125,11 +152,7 @@ class FrameBank:
         self.table = torch.tensor(table, dtype=torch.long, device=device)
         # Soften the contribution of very long recordings and very large domains.
         duration = self.table[:, 1].float().clamp(min=30).pow(0.75)
-        corpus = torch.zeros(len(self.tags), device=device).scatter_add_(
-            0, self.table[:, 3], duration
-        )
-        prob = duration / corpus[self.table[:, 3]].pow(0.25)
-        prob = prob.double() / prob.double().sum()
+        prob = domain_weights(duration, self.table[:, 3], len(self.tags), balance)
         if not 0 <= mixture <= 1 or (mixture > 0 and not policy):
             raise ValueError(
                 "An explicit training policy is required for nonzero mixture"
@@ -171,6 +194,13 @@ class FrameBank:
                 "effective",
                 float(1 / prob.square().sum()),
             )
+        mass = prob.new_zeros(len(self.tags)).scatter_add_(0, self.table[:, 3], prob)
+        print(
+            "source_weights",
+            split,
+            dict(zip(self.tags, mass.tolist(), strict=True)),
+            flush=True,
+        )
         self.cdf = prob.cumsum(0).float()
         self.cdf[-1] = 1
         print(

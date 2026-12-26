@@ -24,7 +24,7 @@ The world is Y-up, +Z forward, in metres at 30 fps. Frame numbers start at zero.
 * `arms` contains left and right wrist positions relative to the hip centre in the yaw frame. `feet` contains left and right **ankle** positions in world space.
 * `detail` can add individual yaw-local elbow and knee keys named `Lelbow`, `Relbow`, `Lknee` and `Rknee`. Orientation tracks named `head`, `Lhand`, `Rhand`, `Lfoot` and `Rfoot` have a frame index followed by the Z and X columns of the yaw-local joint rotation.
 * `events` preserve temporal knots. A spatial lock requires an actual binding. Each binding has a joint, inclusive start and end frames, an XYZ track and an optional space of `world` or `actor`. A named intention by itself defines no spatial target.
-* A rigid object has translation keys, optional rotation keys in XYZW order and a list of grips. Each grip specifies `joint`, `start`, `end`, the socket `point` in object coordinates and optionally `grip` (the joint quaternion in object coordinates) and `offset` (the contact point in joint coordinates). A nonzero offset requires an orientation. For rigid two-handed interaction both grips share the same object track. The compiler bakes the transforms into bindings. Keep the original object specification to edit the scene itself.
+* A rigid object has translation keys, optional rotation keys in XYZW order and a list of grips. Each grip specifies `joint`, `start`, `end`, the socket `point` in object coordinates and optionally `grip` (the joint quaternion in object coordinates) and `offset` (the contact point in joint coordinates). A nonzero offset requires an orientation. For rigid two-handed interaction both grips share the same object track. The compiler retains the object origin keys. A noncentral socket also retains its local point and the carrier rotation. The compiler evaluates both at a common time before applying the wrist transform. Keep the original object specification to edit the scene itself.
 * Compiled JSON stores `frames`, `times`, `values`, `bindings`, `events` and the interpolation chart. Each knot has 21 core values or 63 with details. Curve execution always gives `[T,63]`. Finger controls, when supplied, are separate named tracks of local XYZW keys executed on the output joints. The 73-joint target has no expression blendshapes.
 
 ## Inference and editing
@@ -107,3 +107,40 @@ The solver can adjust free fingers to avoid the ground under a locked palm. User
 ### Distribution audit
 
 Pass descriptor archives, a fixed reference population and a JSON mapping of query IDs to source groups to `python -m motius.coarse.compare left.npz right.npz scale.npz groups.json audit.json`. The first two archives must be paired by ID. Compute each archive with `distribution` or the diagnostic option of `rollout compile`. Keep clips from one asset in the same group. The linear and random Fourier probes are cross-fitted on the groups. Intervals resample groups of held-out predictions. A probe near chance cannot establish equality. The normalized transport distances depend on the supplied scale population. They do not test whether a movement follows its caption.
+
+### Paired motion and independent text samples
+
+Use the same program writer, decoding settings, sampling temperature, support processing and prompt population for the forward training examples and deployment. Specify the training mixture of short and full descriptions explicitly. A change of author, including a different language model, requires new forward samples and an independent audit. The auxiliary author above is a separate model. Its output distribution can differ from that of an external writer.
+
+To measure the original correspondence and create an additional set of partly paired drafts, run
+
+```bash
+python -m motius.coarse.join local/index.json local/render/train.npz local/phase.npz --split train
+python -m motius.coarse.rollout draw local/text/train.npz author/ema.pt local/partial/train.npz --steps 24 --start 18 --anchor local/sketch/train.npz
+python -m motius.coarse.rollout compile local/partial/train.npz local/coupled
+python -m motius.coarse.join local/index.json local/coupled/train.npz local/phase-coupled.npz --split train
+python -m motius.coarse.train local/index.json transferred --init refiner/ema.pt --width 512 --depth 14 --moving-frames --steps 5000 --lr .00004 --warmup 350 --drafts local/coupled/train.npz --alignment local/phase-coupled.npz --transfer 1.5 --secondary-drafts local/render/train.npz --secondary-fraction .5 --draft-batch 24
+```
+
+The fraction `start / steps` controls how much of a paired source sketch is present at the start of integration. Pure text sampling starts at zero without a source. Intermediate states are for training and diagnostics. Only pure forward sampling directly reproduces the deployed sampling procedure.
+
+`join` compares observations in the actor frame on a normalized clock. It measures both the identity alignment and a strictly monotone alignment with local slopes between 1/2 and 2. It also scores a within-domain permutation with different source assets. The reported four-limb agreement fraction requires less than 8 cm endpoint error, 1.25 m/s velocity error, 20 degrees frame error and 10 cm root-height error simultaneously. Those are diagnostic tolerances. The actual training term is smooth. It moves a reliable source bend plane to the new reach direction and transfers distal orientation only on agreeing limbs. Distinct shaft grips, explicit orientations and explicit bends take precedence. Only the primary draft bank uses an alignment. Both sets of drafts use the observation loss. Training checks the index, draft fingerprint, keys, source split, lengths and clock. The sampler requires none of these training artifacts.
+
+### Interactions and temporal edits
+
+`edit.retime` puts the body, props, orientation tracks and explicit contacts on a common clock with integer event endpoints. Conflicting contact times after rounding raise an exception. Shortening a gesture may require choosing new event frames. Two local grip points remain a fixed distance apart as the object turns.
+
+For a compatible articulated hand, `grasp.grasp_shaft` adds a power grip to `shaft.shaft`. Supply the shaft radius in metres, reference wrist rotations, and optionally the shoulder, elbow and wrist positions for each arm. The solver optimizes axial roll and arm swivel, closes the fingers around the cylinder and blends the pose outside the grip. Its geometric check uses finger capsules. Validate against the character and prop meshes separately when available.
+
+### Replicas and resumption
+
+Use a fresh replica destination and preserve the receipt hash printed by export.
+
+```bash
+python -m motius.coarse.replica export local/index.json local/bank shared/replica
+python -m motius.coarse.replica restore local/index.json local/bank shared/replica --receipt "$RECEIPT_SHA"
+python -m motius.coarse.bank local/index.json local/bank
+torchrun --standalone --nproc-per-node=2 -m motius.coarse.train local/index.json large --local-root local/bank --steps 100000 --batch 64 --width 768 --depth 18 --moving-frames --lr .00016 --warmup 1500 --spin .4 --acceleration 1.15 --gravity-dropout .08 --prefix-noise .075 --archive 10000 30000 60000
+```
+
+Restore at the same logical local paths on each training host. The replica verifies every part and reuses existing files only after size and hash checks. Batch size is per rank. The motion bank is partitioned by shard. Each rank samples its own subset. The validation bank is held on rank zero. To exercise restart, add `--stop-at 500` to the initial command. Then repeat the command with that option replaced by `--resume large/resume.pt`. Use the same world size, bank, training options and auxiliary data.

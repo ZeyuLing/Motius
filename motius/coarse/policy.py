@@ -97,12 +97,14 @@ def anchor_transform(program: Program, angle=0.0, offset=(0.0, 0.0, 0.0)):
             path = np.array(b["track"], dtype=float, copy=True)
             path[:, 1:] = vec(r, path[:, 1:]) + d
             revised = dict(b, track=path.tolist())
-            if "orientation" in b:
+            for field in ("orientation", "carrier"):
+                if field not in b:
+                    continue
                 from .interaction import orientation, rotation_track
 
-                frames = np.asarray(b["orientation"])[:, 0]
-                revised["orientation"] = rotation_track(
-                    frames, r @ orientation(b["orientation"], frames)
+                frames = np.asarray(b[field])[:, 0]
+                revised[field] = rotation_track(
+                    frames, r @ orientation(b[field], frames)
                 )
             bindings.append(revised)
     tracks = {}

@@ -39,11 +39,20 @@ def retime(program: Program, frames, alignment=None):
     if keys.ndim != 2 or keys.shape[1] != 2 or np.any(np.diff(keys, axis=0) <= 0):
         raise ValueError("Provide ordered, internal (old_frame, new_frame) pairs")
     before, after = keys.T
-    old = np.interp(np.arange(frames), after, before)
+    if not np.isfinite(keys).all() or np.any(keys != np.rint(keys)):
+        raise ValueError("Retiming needs finite integer frame indices")
 
     def update(t):
         return int(np.rint(np.interp(t, before, after)))
 
+    # A single clock for the body and all props. A rounded interval boundary
+    # must also be a knot for any other socket active on the same frame.
+    edges = {b[k] for b in program.bindings for k in ("start", "end")}
+    times = np.unique(np.r_[before, sorted(edges)])
+    ticks = np.rint(np.interp(times, before, after))
+    if np.any(np.diff(ticks) <= 0):
+        raise ValueError("Retiming collapsed distinct contact or alignment frames")
+    old = np.interp(np.arange(frames), ticks, times)
     values = program.render_tracks(old)
     bindings = []
     for b in program.bindings:
@@ -51,10 +60,7 @@ def retime(program: Program, frames, alignment=None):
         duration = slice(update(b["start"]), update(b["end"]) + 1)
         new_keys = np.arange(frames)[duration]
         chart = program.chart if b.get("space", "world") == "world" else 0.0
-        query = old[duration].copy()
-        if b["start"] != b["end"] and len(query) < 2:
-            raise ValueError("Retiming collapsed a nonzero contact interval")
-        query[0], query[-1] = b["start"], b["end"]
+        query = old[duration]
         xyz = sample_track(points, query, chart=chart)
         revised = dict(
             b,
@@ -62,12 +68,12 @@ def retime(program: Program, frames, alignment=None):
             end=duration.stop - 1,
             track=np.column_stack((new_keys, xyz)).tolist(),
         )
-        if "orientation" in b:
+        for field in ("orientation", "carrier"):
+            if field not in b:
+                continue
             from .interaction import orientation, rotation_track
 
-            revised["orientation"] = rotation_track(
-                new_keys, orientation(b["orientation"], query)
-            )
+            revised[field] = rotation_track(new_keys, orientation(b[field], query))
         bindings.append(revised)
     mandatory = sorted({update(e) for e in program.events} | set(after.astype(int)))
     result = Program.fit(

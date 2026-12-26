@@ -43,7 +43,11 @@ def collect(programs, destination, hip_drop=0.0):
 
 
 class DraftBank:
-    def __init__(self, path, device):
+    def __init__(self, path, device, secondary=None, fraction=0.5):
+        if secondary and not 0 < fraction < 1:
+            raise ValueError("Expected a mixing fraction in (0, 1)")
+        self.other = DraftBank(secondary, device) if secondary else None
+        self.fraction = fraction
         with np.load(path, allow_pickle=False) as z:
             sizes, x, keys = z["sizes"], z["observations"], z["keys"]
         if (
@@ -53,6 +57,7 @@ class DraftBank:
             or len(set(keys)) != len(sizes)
         ):
             raise ValueError("Malformed draft dataset")
+        self.keys = keys
         self.x = torch.as_tensor(x, device=device)
         self.sizes = torch.as_tensor(sizes, device=device, dtype=torch.long)
         self.start = self.sizes.cumsum(0) - self.sizes
@@ -61,24 +66,54 @@ class DraftBank:
         self.axes = torch.tensor([7, 15, 11, 22, 18], device=device)
 
     def batch(self, batch, frames):
+        """Balance two populations without changing the total number of drafts."""
+        n = batch - self.primary_count(batch)
+        if n == 0:
+            return self._sample(batch, frames)
+        x, mask = self._sample(batch - n, frames)
+        y, active = self.other._sample(n, frames)
+        return torch.cat((x, y)), torch.cat((mask, active))
+
+    def primary_count(self, batch):
+        if self.other is None:
+            return batch
+        n = round(batch * self.fraction)
+        if not 0 < n < batch:
+            raise ValueError("Each author must have at least one draw in a batch")
+        return batch - n
+
+    def _sample(self, batch, frames):
         device = self.x.device
         row = torch.randint(len(self.sizes), (batch,), device=device)
+        return self.at(row, frames)[:2]
+
+    def at(self, row, frames):
+        batch, device = len(row), row.device
         sizes = self.sizes[row, None]
         start = (
             (sizes - frames + 1).clamp(min=1) * torch.rand(batch, 1, device=device)
         ).long()
         times = start + torch.arange(frames, device=device)
         valid = times < sizes
-        return self.x[self.start[row, None] + torch.minimum(times, sizes - 1)], valid
+        return (
+            self.x[self.start[row, None] + torch.minimum(times, sizes - 1)],
+            valid,
+            times,
+        )
 
 
 def l2(x, eps=0.001):
     return (x.square().sum(-1) + eps**2).sqrt()
 
 
-def consistency(model, teacher, drafts, stats, fk, batch, frames):
+def consistency(
+    model, teacher, drafts, stats, fk, batch, frames, alignment=None, transfer=1.0
+):
     """One noisy observation update. The reference supplies no wrist or ankle labels."""
-    c, valid = drafts.batch(batch, frames)
+    if alignment is None:
+        c, valid = drafts.batch(batch, frames)
+    else:
+        c, valid, source = alignment.sample(batch, frames)
     device = c.device
     with torch.no_grad():
         x, basis = moving(c, teacher.cfg.moving_frames)
@@ -117,7 +152,14 @@ def consistency(model, teacher, drafts, stats, fk, batch, frames):
     prior = masked((pred - ref).square().mean(-1), valid)
     dist = point + 0.105 * axis + 0.25 * elbow + 0.02 * orient
     total = dist + 1.3 * speed + 0.8 * acc + 0.48 * prior
-    return total, torch.stack([total, point, speed, axis, prior]).detach()
+    details = []
+    if alignment is not None:
+        from .transfer import residual_loss
+
+        cost, coverage = residual_loss(positions, world, c, valid, source, fk)
+        total = total + transfer * cost
+        details = [cost, coverage]
+    return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 
 
 if __name__ == "__main__":

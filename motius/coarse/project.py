@@ -35,7 +35,7 @@ from .kinematics import (
     unit,
     vec,
 )
-from .program import EFFECTORS, Program, positions, sample_track
+from .program import EFFECTORS, Program, positions
 
 
 @dataclass
@@ -126,7 +126,7 @@ def _root_delta(x, bones, target, required, cap, minimum=None):
     return delta
 
 
-def _clavicle(g, x, b, j, goal):
+def _clavicle(g, x, b, j, goal, reserve=None):
     base = BASES[j]
     shoulder = base - 1
     a = x[:, shoulder]
@@ -136,6 +136,10 @@ def _clavicle(g, x, b, j, goal):
     d = norm(goal - a)
     arm = norm(b[base + 1]) + norm(b[base + 2]) - 0.00002
     r = norm(b[base])
+    if reserve is not None:
+        # Avoid the full-extension singularity by engaging the clavicle
+        # first. Keep all of its reach available for distant targets.
+        arm = np.minimum(arm, np.maximum(arm - reserve, np.abs(d - r) + 0.00002))
     cosine = (d * d + r * r - arm * arm) / np.maximum(2 * d * r, 1e-9)
     c = np.maximum((direction * v).sum(-1), cosine).clip(-1, 1)
     out = c[:, None] * direction + np.sqrt(np.maximum(0, 1 - c * c))[:, None] * unit(
@@ -350,7 +354,18 @@ def project(
                 hard[:, j], target[:, 1], np.maximum(target[:, 1], 0.043)
             )
         if j < 2:
-            _clavicle(g, x, b, j, target)
+            reserve = None
+            if program is not None:
+                wrap_mask = np.zeros(n, bool)
+                for binding in program.bindings:
+                    if (
+                        binding["joint"] == EFFECTORS[j]
+                        and "cylinder_radius" in binding
+                    ):
+                        wrap_mask[binding["start"] : binding["end"] + 1] = True
+                if wrap_mask.any():
+                    reserve = 0.008 * fade(wrap_mask)
+            _clavicle(g, x, b, j, target, reserve)
         guide = root + vec(auth, guides[:, j]) - x[:, BASES[j]]
         use = 0.20 * (norm(guides[:, j]) > 0)[:, None]
         _two_bone(g, x, b, j, target, guide, use, floor, continuity)
@@ -364,6 +379,11 @@ def project(
     locked, orientations, points = controls(program, curves)
     if locked.any():
         align(g, locked, orientations)
+        wrap = {b["joint"] for b in program.bindings if "cylinder_radius" in b}
+        if wrap:
+            from .arm_grip import fit_elbows
+
+            fit_elbows(g, b, x, program.bindings, floor)
         if continuity:
             for j, tip in enumerate(TIPS[:2]):
                 if not locked[:, j].any():
@@ -375,9 +395,9 @@ def project(
                     base,
                     x[:, base, 1],
                     0.002 if floor else None,
-                    limit=46.0,
-                    rounds=52,
-                    swivel=False,
+                    limit=35.0 if EFFECTORS[j] in wrap else 46.0,
+                    rounds=100 if EFFECTORS[j] in wrap else 52,
+                    swivel=EFFECTORS[j] in wrap,
                 )
                 lower = g[:, tip - 1]
                 step = tr(lower) @ g[:, tip]
@@ -445,11 +465,17 @@ def project(
         output = _stable_chain(reference, output, rig, altered)
     if locked.any():
         output.marker_error, output.angle_error = errors(output, rig, curves, program)
-        if floor:
+        if floor and not frozen_digits and not frozen_upper and locked[:, :2].any():
             from .clearance import clear_digits
 
-            if not frozen_digits and not frozen_upper and locked[:, :2].any():
-                clear_digits(output.local, rig, root, locked)
+            clear_digits(output.local, rig, root, locked)
+        if any("cylinder_radius" in b for b in program.bindings):
+            if frozen_digits or frozen_upper:
+                raise ValueError("Locked finger tracks conflict with cylinder wrapping")
+            from .grasp import close_hands
+
+            close_hands(output.local, rig, program.bindings)
+        if floor:
             xyz = rig.positions(output.local, root)
             marker = final[:, TIPS] + vec(orientations, points)
             output.grip_penetration = -float(marker[locked, 1].min(initial=0.0))
@@ -461,31 +487,6 @@ def project(
 
 def bind_object(program, joint, start, end, translations, local_point, rotations=None):
     """Attach a task-space point to the pose track of a prop. All units are metres."""
-    time = np.arange(start, end + 1)
-    target = sample_track(translations, time)
-    if rotations is not None:
-        from scipy.spatial.transform import Rotation, Slerp
+    from .interaction import bind_socket
 
-        q = np.asarray(rotations, dtype=float)
-        r = Rotation.from_quat(q[:, 1:])
-        if len(q) > 1:
-            r = Slerp(q[:, 0], r)(np.clip(time, q[0, 0], q[-1, 0]))
-        target += r.apply(local_point)
-    else:
-        target += np.asarray(local_point)
-    binding = {
-        "joint": joint,
-        "start": start,
-        "end": end,
-        "space": "world",
-        "track": np.column_stack((time, target)).tolist(),
-    }
-    return Program(
-        program.frames,
-        program.times,
-        program.values,
-        [*program.bindings, binding],
-        sorted(set(program.events) | {start, end}),
-        program.chart,
-        program.tracks.copy(),
-    )
+    return bind_socket(program, joint, start, end, translations, local_point, rotations)

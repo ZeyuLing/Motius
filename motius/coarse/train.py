@@ -83,11 +83,23 @@ def train(opts):
         world=world,
         policy=opts.policy,
         mixture=opts.mixture,
+        balance=opts.balance,
     )
-    drafts = DraftBank(opts.drafts, device) if opts.drafts else None
+    if (opts.secondary_drafts or opts.alignment) and not opts.drafts:
+        raise ValueError("Secondary drafts and alignment require a primary set")
+    drafts = (
+        DraftBank(opts.drafts, device, opts.secondary_drafts, opts.secondary_fraction)
+        if opts.drafts
+        else None
+    )
     inputs_sha = {
         k: file_hash(p)
-        for k, p in (("policy", opts.policy), ("drafts", opts.drafts))
+        for k, p in (
+            ("policy", opts.policy),
+            ("drafts", opts.drafts),
+            ("secondary", opts.secondary_drafts),
+            ("alignment", opts.alignment),
+        )
         if p
     }
     val = FrameBank(manifest, device, split="valid") if primary else None
@@ -106,6 +118,13 @@ def train(opts):
         net.parameters(), lr=opts.lr, betas=(0.9, 0.95), weight_decay=0.02, fused=gpu
     )
     index_sha = file_hash(opts.index)
+    alignment = None
+    if opts.alignment:
+        from .transfer import Phases
+
+        alignment = Phases(
+            opts.alignment, bank, drafts, index_sha, inputs_sha["drafts"]
+        )
     count = sum(p.numel() for p in net.parameters())
     if primary:
         spec = dict(
@@ -170,6 +189,8 @@ def train(opts):
         DistributedDataParallel(
             net,
             device_ids=[device.index or torch.cuda.current_device()] if gpu else None,
+            gradient_as_bucket_view=True,
+            broadcast_buffers=False,
         )
         if world > 1
         else net
@@ -201,7 +222,15 @@ def train(opts):
         )
         if teacher is not None:
             weak, fields = consistency(
-                model, teacher, drafts, stats, fk, opts.draft_batch, opts.frames
+                model,
+                teacher,
+                drafts,
+                stats,
+                fk,
+                opts.draft_batch,
+                opts.frames,
+                alignment,
+                opts.transfer,
             )
             loss = loss + opts.weak * weak
             logged = torch.cat((loss.detach()[None], logged[1:], fields))
@@ -253,6 +282,8 @@ def train(opts):
     names = ("loss", "pose", "hand", "position", "speed", "tips")
     if teacher is not None:
         names += ("weak", "endpoint", "derivative", "axis", "prior")
+        if alignment is not None:
+            names += ("transfer", "coverage")
     optimize(
         opts,
         net,
@@ -276,6 +307,11 @@ def cli():
     parser.add_argument("index")
     parser.add_argument("out")
     parser.add_argument("--local-root")
+    parser.add_argument(
+        "--stop-at",
+        type=int,
+        help="Finish at this step while preserving the full LR schedule for resume",
+    )
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     for name, default in {
         "width": 384,
@@ -314,7 +350,19 @@ def cli():
     parser.add_argument("--one-view", action="store_true")
     parser.add_argument("--policy")
     parser.add_argument("--mixture", type=float, default=0.0)
+    parser.add_argument(
+        "--balance",
+        type=float,
+        default=0.25,
+        help="Exponent for inverse per-source sampling mass",
+    )
     parser.add_argument("--drafts")
+    parser.add_argument("--secondary-drafts")
+    parser.add_argument(
+        "--alignment", help="coarse.join archive for the primary drafts"
+    )
+    parser.add_argument("--transfer", type=float, default=1.0)
+    parser.add_argument("--secondary-fraction", type=float, default=0.5)
     parser.add_argument("--draft-batch", type=int, default=24)
     parser.add_argument("--weak", type=float, default=0.4)
     parser.add_argument("--archive", type=int, nargs="*", default=[])

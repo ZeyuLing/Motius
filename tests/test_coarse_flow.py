@@ -275,3 +275,117 @@ def test_paired_probes_are_grouped_and_check_schema():
     assert d["nonlinear"]["low"] > 0.85 and d["phase_w1"] > 4.0
     with pytest.raises(ValueError):
         prediction(a, a, np.zeros(len(a)))
+
+
+def test_source_frequency_tempering():
+    from motius.coarse.bank import domain_weights
+
+    n = torch.tensor([1.0, 2.0, 1.0, 4.0, 8.0])
+    ids = torch.tensor([0, 0, 0, 1, 1])
+    for balance in (0.0, 0.25, 0.55, 1.0):
+        p = domain_weights(n, ids, 3, balance)
+        assert float(p[:3].sum() / p[3:].sum()) == pytest.approx(
+            (4 / 12) ** (1 - balance), abs=1e-6
+        )
+        assert float(p[1]) == pytest.approx(2 * float(p[0]))
+        assert float(p[4]) == pytest.approx(2 * float(p[3]))
+        assert float(p.sum()) == pytest.approx(1)
+    for b in (-1.0, 1.1):
+        with pytest.raises(ValueError):
+            domain_weights(n, ids, 2, b)
+
+
+def test_mixed_authors_keep_allocation_and_padding(tmp_path):
+    paths = []
+    for i, length in enumerate([9, 11]):
+        p = tmp_path / f"draft{i}.npz"
+        np.savez(
+            p,
+            sizes=[length],
+            keys=[str(i)],
+            observations=np.full((length, CONDITION), i + 1, np.float32),
+        )
+        paths.append(p)
+    bank = DraftBank(paths[0], "cpu", paths[1], 0.25)
+    x, mask = bank.batch(12, 16)
+    assert x.shape == (12, 16, CONDITION)
+    assert x[:9].eq(1).all() and x[9:].eq(2).all()
+    assert mask.sum(-1).tolist() == [9] * 9 + [11] * 3
+    with pytest.raises(ValueError):
+        bank.batch(1, 16)
+    with pytest.raises(ValueError):
+        DraftBank(paths[0], "cpu", paths[1], -0.5)
+
+
+def test_coupled_author_uses_the_same_sampling_path():
+    torch.manual_seed(73)
+    model = TrackFlow(AuthorConfig(text=20, width=64, depth=2, head=32)).eval()
+    text = torch.randn(4, 20)
+    noise = torch.randn(4, 64, 29)
+    anchor = torch.randn_like(noise)
+    stats = {
+        "xm": torch.zeros(20),
+        "xs": torch.ones(20),
+        "ym": torch.zeros(29),
+        "ys": torch.ones(29),
+    }
+    regular = draw(model, stats, text, noise, steps=6)
+    torch.testing.assert_close(
+        regular,
+        draw(model, stats, text, noise, steps=6, start=0, anchor=anchor),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        draw(model, stats, text, noise, steps=6, start=6, anchor=anchor),
+        anchor,
+        atol=0,
+        rtol=0,
+    )
+    halfway = draw(model, stats, text, noise, steps=6, start=3, anchor=anchor)
+    assert torch.isfinite(halfway).all() and not torch.allclose(regular, halfway)
+    with pytest.raises(ValueError):
+        draw(model, stats, text, noise, start=3)
+    with pytest.raises(ValueError):
+        draw(model, stats, text, noise, steps=5, start=6, anchor=anchor)
+
+
+def test_coupled_rollout_cli_does_not_confuse_time_with_solver_step(tmp_path):
+    from dataclasses import asdict
+
+    from motius.coarse.rollout import draw as sample_to_disk
+
+    cfg = AuthorConfig(text=12, width=64, depth=1, head=32)
+    stats = {
+        "xm": torch.zeros(12),
+        "xs": torch.ones(12),
+        "ym": torch.zeros(29),
+        "ys": torch.ones(29),
+    }
+    model = TrackFlow(cfg).eval()
+    ckpt = tmp_path / "model.pt"
+    torch.save({"config": asdict(cfg), "stats": stats, "ema": model.state_dict()}, ckpt)
+    keys = ["a", "b"]
+    text = tmp_path / "text.npz"
+    anchor = tmp_path / "pair.npz"
+    np.savez(
+        text,
+        keys=keys,
+        source="trial",
+        index=[[0, 1], [1, 0]],
+        feature=np.ones((2, 12), np.float32),
+    )
+    value = np.ones((2, 64, 29), np.float32)
+    np.savez(anchor, keys=keys, captions="trial", sketches=value)
+    output = tmp_path / "draw.npz"
+    sample_to_disk(text, ckpt, output, batch=1, steps=4, device="cpu")
+    with np.load(output) as result:
+        assert not np.array_equal(result["sketches"], value)
+    sample_to_disk(text, ckpt, output, steps=4, start=4, anchor=anchor, device="cpu")
+    with np.load(output) as result:
+        np.testing.assert_array_equal(result["sketches"], value)
+    np.savez(anchor, keys=keys[::-1], captions="trial", sketches=value)
+    with pytest.raises(ValueError):
+        sample_to_disk(
+            text, ckpt, output, steps=4, start=2, anchor=anchor, device="cpu"
+        )

@@ -34,6 +34,8 @@ def draw(
     guidance=2.0,
     brief=0.0,
     limit=0,
+    anchor=None,
+    start=0,
 ):
     from .author import Author
 
@@ -56,6 +58,20 @@ def draw(
         keys = z["keys"]
         feature = z["feature"]
         index = z["index"]
+        source = z["source"].item() if start else None
+    paired = None
+    if start:
+        if anchor is None:
+            raise ValueError("Source-conditioned sampling requires paired sketches")
+        with np.load(anchor, allow_pickle=False) as z:
+            if source != z["captions"].item() or not np.array_equal(z["keys"], keys):
+                raise ValueError("Source sketches must match the ordered captions")
+            paired = z["sketches"]
+        if len(paired) != len(keys) or not np.isfinite(paired).all():
+            raise ValueError("Invalid paired sketches")
+        stamp.update(start=start, anchor=file_hash(anchor))
+    elif anchor is not None:
+        raise ValueError("Omit the anchor for pure text input")
     take = (
         np.arange(len(keys))
         if not limit or limit >= len(keys)
@@ -63,12 +79,17 @@ def draw(
     )
     pick = rng.random(len(take)) < brief
     selected = index[pick.astype(int), take]
-    start = time.monotonic()
+    started = time.monotonic()
     result = []
     for a in range(0, len(selected), batch):
         x = feature[selected[a : a + batch]]
         sample = model.sample(
-            x, seed=int(rng.integers(1, 2**31)), steps=steps, guidance=guidance
+            x,
+            seed=int(rng.integers(1, 2**31)),
+            steps=steps,
+            guidance=guidance,
+            anchor=None if paired is None else paired[take[a : a + batch]],
+            start=start,
         )
         result.append(sample)
         if a % (32 * batch) == 0 or a + len(x) == len(take):
@@ -77,7 +98,7 @@ def draw(
                 a + len(x),
                 len(take),
                 "sec",
-                round(time.monotonic() - start, 2),
+                round(time.monotonic() - started, 2),
                 flush=True,
             )
     raw = np.concatenate(result)
@@ -129,7 +150,7 @@ def compile_tracks(
     if len(set(keys)) != len(codes) or len(keys) != len(codes):
         raise ValueError("Duplicate or missing rollout")
     times, desc, sizes = [], [], []
-    start = time.monotonic()
+    started = time.monotonic()
     programs = {}
     name = destination / source.stem
     # Append to disk rather than accumulating millions of rendered frames in RAM.
@@ -159,7 +180,7 @@ def compile_tracks(
                 "frames",
                 sum(sizes),
                 "sec",
-                round(time.monotonic() - start, 2),
+                round(time.monotonic() - started, 2),
                 flush=True,
             )
     summary = dict(
@@ -230,6 +251,8 @@ if __name__ == "__main__":
     a.add_argument("--guidance", type=float, default=2.0)
     a.add_argument("--brief", type=float, default=0.0)
     a.add_argument("--limit", type=int, default=0)
+    a.add_argument("--anchor", type=Path)
+    a.add_argument("--start", type=int, default=0)
     a = sub.add_parser("compile")
     a.set_defaults(fn=compile_tracks)
     a.add_argument("source", type=Path)

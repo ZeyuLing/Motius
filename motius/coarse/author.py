@@ -77,15 +77,42 @@ def text_input(features, stats):
 
 
 @torch.inference_mode()
-def draw(model, stats, text, initial, steps=24, guidance=2.0, temperature=1.0):
+def draw(
+    model,
+    stats,
+    text,
+    initial,
+    steps=24,
+    guidance=2.0,
+    temperature=1.0,
+    anchor=None,
+    start=0,
+):
+    """Integrate the text author, optionally starting on a paired FM path.
+
+    start=0 is ordinary text inference. For k>0 use the training interpolation
+    (1-k/N) * noise + (k/N) * source and run the last N-k solver steps.
+    Use the same codec and caption features in both cases. Source agreement
+    and distribution shift must be measured separately for every k.
+    """
     if initial.shape != (len(text), LENGTH, CHANNELS) or steps < 1 or temperature <= 0:
         raise ValueError("Expected noise [B,64,29] and a positive sample schedule")
+    if not isinstance(start, int) or not 0 <= start <= steps:
+        raise ValueError("Invalid start on the sampling schedule")
     z = initial * temperature
+    if start:
+        if anchor is None or anchor.shape != z.shape:
+            raise ValueError("Expected one paired sketch per noise sample")
+        anchor = torch.as_tensor(anchor, device=z.device, dtype=z.dtype)
+        if start == steps:
+            return anchor
+        y = ((anchor - stats["ym"]) / stats["ys"]).clamp(-10.0, 10.0)
+        z = torch.lerp(z, y, start / steps)
     cond = text_input(text, stats)
     guided = guidance != 1.0
     if guided:
         cond = torch.cat((torch.zeros_like(cond), cond))
-    for k in range(steps):
+    for k in range(start, steps):
         t = torch.full((len(cond),), k / steps, device=z.device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=z.is_cuda):
             output = model(torch.cat((z, z)) if guided else z, t, cond)

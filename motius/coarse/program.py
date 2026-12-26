@@ -230,6 +230,26 @@ class Program:
                 raise ValueError("Overlapping bindings on one effector")
             spans.append((b["start"], b["end"]))
             sample_track(b["track"], np.array([b["start"]]))
+            if "point" in b or "carrier" in b:
+                from .interaction import orientation
+
+                p = np.asarray(b.get("point"), float)
+                if p.shape != (3,) or not np.isfinite(p).all() or "carrier" not in b:
+                    raise ValueError(
+                        "Socket needs a finite prop-space point and carrier rotation"
+                    )
+                orientation(b["carrier"], [b["start"]])
+            if "cylinder_radius" in b:
+                radius = float(b["cylinder_radius"])
+                if (
+                    b["joint"] not in EFFECTORS[:2]
+                    or "orientation" not in b
+                    or not np.isfinite(radius)
+                    or radius <= 0
+                ):
+                    raise ValueError(
+                        "Cylinder needs an oriented hand and a positive radius"
+                    )
             if "orientation" in b or "marker" in b:
                 from .interaction import marker, orientation
 

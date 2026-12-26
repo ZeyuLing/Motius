@@ -100,6 +100,7 @@ def shaft(
     hand_axes=None,
     offsets=None,
     smooth=2.0,
+    arms=None,
 ):
     """Bind one or two hands to a cylinder with known endpoints in metres.
 
@@ -124,9 +125,18 @@ def shaft(
     times = np.arange(start, start + len(tip))
     if times[-1] >= program.frames or start < 0:
         raise ValueError("Grip interval outside timeline")
-    pose, grasp = complete_roll(tip - butt, reference, hand_axes, smooth)
     if offsets is None:
         offsets = np.zeros((len(joints), 3))
+    if arms is not None:
+        from .arm_grip import arm_roll
+
+        if hand_axes is None:
+            raise ValueError("Need a local shaft axis for arm-aware roll")
+        pose, grasp = arm_roll(
+            butt, tip, distances, reference, arms, offsets, hand_axes
+        )
+    else:
+        pose, grasp = complete_roll(tip - butt, reference, hand_axes, smooth)
     ori = rotation_track(times, pose)
     path = np.column_stack((times, butt))
     result = replace(program)

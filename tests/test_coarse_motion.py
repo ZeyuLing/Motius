@@ -426,3 +426,59 @@ def test_rigid_tool_roll_and_hand_offsets():
             [0.41, 0.09],
             reference,
         )
+
+
+def test_retime_rigid_prop_with_staggered_grasps():
+    from motius.coarse.interaction import controls, orientation, rotation_track
+    from motius.coarse.program import sample_track
+
+    _rig, _, _, body = synthetic()
+    origin = [[0, 0, 1, 0], [12, 0.2, 1.1, 0], [31, -0.1, 1.3, 0.4]]
+    rotations = rotation_track(
+        [0, 7, 11, 18, 36], heading(np.array([0.0, 1.5, 4.0, 1.2, 2.0]))
+    )
+    marker = np.array([0.0, 0.04, 0.078])
+    p = body
+    points = np.array([[0.4, 0.0, 0.16], [-0.4, 0.0, 0.16]])
+    for j, (name, start, end) in enumerate([("Lhand", 3, 34), ("Rhand", 6, 30)]):
+        p = bind_socket(
+            p,
+            name,
+            start,
+            end,
+            origin,
+            points[j],
+            rotations,
+            grip=[0.0, 0.0, 1.0, 0.0],
+            offset=marker,
+        )
+    assert len(p.bindings[0]["track"]) == 3
+    p = Program.from_dict(json.loads(json.dumps(p.to_dict())))
+    q, src = retime(p, 89, [(11, 32), (18, 57)])
+    angle, d = 0.76, np.array([0.61, 0.0, -0.33])
+    scene = anchor_transform(q, angle, d)
+    v = scene.execute()
+    mask, wrist, offsets = controls(scene, v)
+    t = np.where(mask[:, :2].all(axis=1))[0]
+    assert src[t[0]] == 6 and src[t[-1]] == 30
+    expected = sample_track(origin, src[t])[:, None] + vec(
+        orientation(rotations, src[t])[:, None], points
+    )
+    expected = vec(heading(angle), expected) + d
+    result = positions(v)[t, :2] + vec(wrist[t, :2], offsets[t, :2])
+    np.testing.assert_allclose(result, expected, atol=2e-6)
+    np.testing.assert_allclose(norm(result[:, 0] - result[:, 1]), 0.8, atol=2e-6)
+    again, _ = retime(q, 65)
+    v = again.execute()
+    mask, wrist, offsets = controls(again, v)
+    placed = positions(v) + vec(wrist, offsets)
+    spacing = norm(placed[:, 0] - placed[:, 1])
+    np.testing.assert_allclose(spacing[mask[:, :2].all(axis=1)], 0.8, atol=2e-6)
+    with pytest.raises(ValueError, match="collapsed"):
+        retime(p, 4)
+    with pytest.raises(ValueError, match="integer"):
+        retime(p, 63, [(14.3, 20)])
+    broken = dict(p.bindings[0])
+    del broken["carrier"]
+    with pytest.raises(ValueError, match="carrier"):
+        replace(p, bindings=[broken])

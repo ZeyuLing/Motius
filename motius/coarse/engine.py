@@ -44,6 +44,11 @@ def optimize(
         or start >= opts.steps
     ):
         raise ValueError("Invalid optimizer schedule")
+    stop_at = getattr(opts, "stop_at", None) or opts.steps
+    if not start < stop_at <= opts.steps:
+        raise ValueError(
+            "Checkpoint boundary must follow the current step within the schedule"
+        )
     graph, captured = None, None
     if gpu:
         torch.cuda.synchronize()
@@ -51,7 +56,7 @@ def optimize(
     previous = start
     totals = torch.zeros(len(fields) + 1, device=device)
     eparams, current = list(ema.parameters()), [p.detach() for p in net.parameters()]
-    for step in range(start + 1, opts.steps + 1):
+    for step in range(start + 1, stop_at + 1):
         lr = rate(step, opts.steps, opts.lr, opts.warmup)
         opt.param_groups[0]["lr"] = lr
         if gpu and opts.graph and step == start + 11:
@@ -71,7 +76,7 @@ def optimize(
         torch._foreach_lerp_(eparams, current, max(1 - opts.ema, 2 / (step + 2)))
         totals[:-1].add_(logged)
         totals[-1].add_(grad_norm)
-        final = step == opts.steps
+        final = step == stop_at
         if step % opts.log_every == 0 or step in (start + 1, start + 12) or final:
             if world > 1:
                 dist.all_reduce(totals)
