@@ -276,3 +276,153 @@ def test_exports(tmp_path):
     channels = np.loadtxt(lines[lines.index("MOTION") + 3 :])
     assert channels.shape == (len(c), 3 + 3 * 73)
     np.testing.assert_allclose(channels[:, :3] * 0.01, result.root, atol=1.0e-6)
+
+
+def test_quarantined_clip_isolation():
+    from motius.coarse.prepare import convert_arrays
+
+    rig, _, root, _ = synthetic(20)
+    outlier = root.copy()
+    outlier[7, 1] = 8000.0
+    x = np.zeros((2 * len(root), 73, 4), np.float32)
+    x[..., 0] = 1.0
+    data = {
+        "q": x,
+        "root": np.concatenate([outlier, root]),
+        "offsets": np.stack([rig.offsets] * 2),
+        "names": np.asarray(rig.names),
+        "parents": rig.parents,
+        "sizes": [len(root)] * 2,
+        "records": np.frombuffer(
+            json.dumps(
+                [
+                    {"key": str(i), "asset": str(i), "project": "", "text": ""}
+                    for i in range(2)
+                ]
+            ).encode(),
+            dtype=np.uint8,
+        ),
+    }
+    a, c = convert_arrays(data)
+    assert c[0]["skip"] == "root_jump" and c[1]["skip"] == ""
+    assert c[1]["start"] == len(root) and np.isfinite(a["views"]).all()
+    assert len(a["times"]) == sum(e[0] for e in c[1]["codec"])
+    assert not a["views"][: len(root)].any() and a["views"][len(root) :].any()
+
+
+def test_palm_floor_independent_of_finger_motion():
+    from motius.coarse.clearance import lift_object, palm_clearance
+    from motius.coarse.interaction import controls
+
+    rig, _, _root, p = synthetic()
+    hand = bind_socket(
+        p,
+        "Rhand",
+        6,
+        23,
+        [[6, 0.0, 0.004, 0.0]],
+        [0.0, 0.0, 0.0],
+        grip=[2**-0.5, 0.0, 0.0, 2**-0.5],
+        offset=[0.0, 0.0, 0.0],
+    )
+    np.testing.assert_allclose(palm_clearance(hand, rig)[6:24, 1], -0.006, atol=1.0e-6)
+    with pytest.raises(ValueError):
+        lift_object(hand, rig, max_shift=0.001)
+    fixed, shift = lift_object(hand, rig)
+    np.testing.assert_allclose(shift, [0.0, 0.007, 0.0], atol=1e-6)
+    assert palm_clearance(fixed, rig).min() >= 0.00099
+    assert palm_clearance(hand, rig).min() < 0
+    mask, g, _ = controls(fixed, fixed.execute())
+    before = controls(hand, hand.execute())
+    np.testing.assert_array_equal(before[0], mask)
+    np.testing.assert_array_equal(before[1], g)
+
+
+def test_digit_clearance_preserves_the_palm():
+    from motius.coarse.clearance import clear_digits
+
+    rig, q, root, _ = synthetic()
+    rig.parents[14] = 13
+    rig.offsets[14, 2] = 0.08
+    q[:, 12] = np.swapaxes(to_global(q, rig.parents)[:, 11], -1, -2) @ axis_angle(
+        0, np.pi / 2
+    )
+    q[:, 13] = np.eye(3)
+    root[:, 1] += 0.05 - rig.positions(q, root)[:, 12, 1]
+    prior = q.copy()
+    locked = np.zeros((len(root), 4), bool)
+    locked[:, 1] = True
+    assert rig.positions(q, root)[:, 14, 1].min() < -0.03
+    clear_digits(q, rig, root, locked)
+    np.testing.assert_array_equal(prior[:, BODY73], q[:, BODY73])
+    assert rig.positions(q, root)[:, 14, 1].min() >= -1.0e-6
+
+
+def test_foot_tracks_are_independent():
+    from motius.coarse.support import settle
+
+    _rig, _, _, p = synthetic()
+    c = p.execute()
+    c[:, 15:21] = [0.12, 0.076, 0.0, -0.12, 0.076, 0.0]
+    c[:, 15] += np.sin(np.linspace(0.0, 3.0, len(c))) * 0.025
+    c[17:28, 16] += 0.18 * np.sin(np.linspace(0.0, np.pi, 11))
+    p = Program.fit(c, stride=3, tolerance=0.005, events=[20], quantize=False)
+    p = bind_object(p, "Lhand", 21, 26, [[21, 0.34, 1.12, 0.27]], [0, 0, 0])
+    new = settle(p)
+    assert new.tracks and not p.tracks and new.events == p.events
+    np.testing.assert_array_equal(new.execute()[:, :15], p.execute()[:, :15])
+    np.testing.assert_array_equal(new.execute()[p.events], p.execute()[p.events])
+    other = Program.from_dict(json.loads(json.dumps(new.to_dict())))
+    np.testing.assert_allclose(other.execute(), new.execute(), atol=2.0e-6)
+    shifted = anchor_transform(new, 0.57, (0.1, 0.0, 0.22))
+    np.testing.assert_allclose(
+        condition(shifted.execute()), condition(new.execute()), atol=0.0003
+    )
+    dest, _ = retime(new, 85, [(20, 36)])
+    np.testing.assert_allclose(dest.execute()[36], new.execute()[20], atol=1.0e-6)
+    with pytest.raises(ValueError):
+        replace(new, tracks={"Lhand": [[1.5, 0, 0, 0]]})
+
+
+def test_rigid_tool_roll_and_hand_offsets():
+    from motius.coarse.interaction import controls
+    from motius.coarse.shaft import shaft, transport
+
+    _, _, _, p = synthetic()
+    t = np.linspace(0, 4 * np.pi, p.frames)
+    axis = np.column_stack([np.sin(t), np.zeros_like(t), np.cos(t)])
+    butt = np.column_stack([np.sin(t) * 0.24, np.ones_like(t), np.cos(t) * 0.26])
+    rotation = transport(axis) @ axis_angle(2, 0.12 * t)
+    reference = rotation[:, None] @ axis_angle(0, np.array([-np.pi * 0.5, np.pi * 0.5]))
+    hand_axes = np.array([[0.0, -1.0, 0.0], [0.0, 1.0, 0.0]])
+    pp, obj, grip = shaft(
+        p,
+        0,
+        butt,
+        butt + axis,
+        ["Lhand", "Rhand"],
+        [0.41, 0.09],
+        reference,
+        hand_axes=hand_axes,
+        offsets=[[0.03, 0.0, 0.075], [-0.03, 0.0, 0.075]],
+    )
+    np.testing.assert_allclose(obj[..., 2], axis, atol=2.0e-6)
+    cc = pp.execute()
+    locked, ori, offsets = controls(pp, cc)
+    assert locked[:, :2].all()
+    hand = positions(cc)[:, :2] + vec(ori[:, :2], offsets[:, :2])
+    np.testing.assert_allclose(hand[:, 0] - hand[:, 1], axis * 0.32, atol=1.0e-6)
+    np.testing.assert_allclose(ori[:, :2], obj[:, None] @ grip, atol=2.0e-6)
+    np.testing.assert_allclose(
+        vec(grip, hand_axes), [[0, 0, 1], [0, 0, 1]], atol=2.0e-6
+    )
+    with pytest.raises(ValueError):
+        shaft(
+            p,
+            0,
+            butt,
+            butt + axis * np.linspace(1.0, 1.2, len(t))[:, None],
+            ["Lhand", "Rhand"],
+            [0.41, 0.09],
+            reference,
+        )

@@ -47,6 +47,9 @@ def cli():
     a.add_argument("--guidance", type=float, default=2.0)
     a.add_argument("--seed", type=int, default=42)
     a.add_argument("--frames", type=int)
+    a.add_argument(
+        "--settle", action="store_true", help="Stabilize free, low-speed ankle tracks"
+    )
     a = actions.add_parser(
         "compile",
         help="Compile track JSON, attach props and optionally change the clock",
@@ -59,6 +62,9 @@ def cli():
         help="JSON list of rigid prop tracks with grip intervals",
     )
     a.add_argument("--frames", type=int)
+    a.add_argument(
+        "--settle", action="store_true", help="Stabilize free, low-speed ankle tracks"
+    )
     a.add_argument(
         "--alignment",
         type=Path,
@@ -167,6 +173,10 @@ def cli():
                 opt.frames,
                 json.loads(opt.alignment.read_text()) if opt.alignment else None,
             )
+    if getattr(opt, "settle", False):
+        from .support import settle
+
+        p = settle(p)
     write_program(p, opt.output)
 
 

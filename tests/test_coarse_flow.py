@@ -262,3 +262,16 @@ def test_socket_probe(side, offset, turn):
     if turn:
         assert stats["raw"]["peak_deg"]["max"] > 16
         assert stats["raw"]["peak_mm"]["max"] > 35
+
+
+def test_paired_probes_are_grouped_and_check_schema():
+    from motius.coarse.compare import compare, prediction
+
+    a = np.random.default_rng(612).standard_normal((240, 6))
+    groups = np.repeat(np.arange(len(a) // 6), 6)
+    np.testing.assert_allclose(prediction(a, a, groups).mean(), 0.5)
+    d = compare(a, a + 6.0, groups, a, ["phase_" + str(k) for k in range(6)])
+    assert d["groups"] == 40 and d["linear"]["mean"] > 0.95
+    assert d["nonlinear"]["low"] > 0.85 and d["phase_w1"] > 4.0
+    with pytest.raises(ValueError):
+        prediction(a, a, np.zeros(len(a)))

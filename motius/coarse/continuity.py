@@ -43,7 +43,7 @@ def lift_twist(r, bone, limit=30.0):
     return matrix(axis * correction[:, None]) @ r
 
 
-def ease_rotation(r, limit=40.0, rounds=6):
+def ease_rotation(r, limit=40.0, rounds=6, fixed=None):
     """Reduce isolated angular impulses along geodesics, without Euclidean matrix blending."""
     if len(r) < 3:
         return r
@@ -57,6 +57,8 @@ def ease_rotation(r, limit=40.0, rounds=6):
         offset = np.zeros_like(delta, shape=(len(r), 3))
         offset[:-1] += step
         offset[1:] -= step
+        if fixed is not None:
+            offset[fixed] = 0.0
         r = matrix(offset) @ r
     return r
 
@@ -71,7 +73,7 @@ def smooth_limb_twist(g, bones, frozen_upper=False):
 
 
 def smooth_ends(g, curves, frozen_upper=False, limit=42.0):
-    for j, i in ((15, 1), (11, 2), (22, 3), (18, 4), (23, None), (19, None)):
+    for j, i in ((7, 0), (15, 1), (11, 2), (22, 3), (18, 4), (23, None), (19, None)):
         if frozen_upper and j < 16:
             continue
         if i is not None and np.any(curves[:, 33 + 6 * i : 39 + 6 * i]):
@@ -250,7 +252,9 @@ def floor_tuck(g, x, rig, explicit, cap):
         x[:, j] = x[:, j - 1] + vec(g[:, j - 1], rig.body[j])
 
 
-def relax_limb(g, bones, base, start_height, clearance=0.002, limit=46.0, rounds=28):
+def relax_limb(
+    g, bones, base, start_height, clearance=0.002, limit=46.0, rounds=28, swivel=True
+):
     """Descend on two-bone IK's three free rotational degrees of freedom.
 
     A common rotation around the line to the target and independent axial
@@ -284,6 +288,10 @@ def relax_limb(g, bones, base, start_height, clearance=0.002, limit=46.0, rounds
         first, second = unit(vec(upper, a)), unit(vec(lower, b))
         ma = (ga * first).sum(-1, keepdims=True) * first
         mb = (gb * second).sum(-1, keepdims=True) * second
+        if not swivel:
+            upper[:] = matrix(0.17 * ma) @ upper
+            lower[:] = matrix(0.17 * mb) @ lower
+            continue
         common = 0.5 * ((ga + gb) * axis).sum(-1, keepdims=True) * axis
         swing = matrix(0.18 * common)
         if clearance is not None:

@@ -78,7 +78,18 @@ def retime(program: Program, frames, alignment=None):
         tolerance=0.025,
         quantize=False,
     )
-    return replace(result, chart=program.chart), old
+    tracks = {}
+    for k, path in program.tracks.items():
+        # Preserve an independent track even if it has narrow events that
+        # do not meet the joint adaptive knot selection threshold.
+        indices = np.array(
+            sorted({update(row[0]) for row in path} | set(mandatory)), dtype=int
+        )
+        points = sample_track(
+            path, old[indices], chart=program.chart if k in ("Lfoot", "Rfoot") else 0.0
+        )
+        tracks[k] = np.column_stack((indices, points)).tolist()
+    return replace(result, chart=program.chart, tracks=tracks), old
 
 
 def compose(source, locomotion, *, rotate_path=True, carry_bob=0.0):

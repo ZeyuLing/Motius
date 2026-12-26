@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from .adapt import bind_curves
+from .clearance import lift_object, palm_clearance
 from .continuity import rotvec
 from .interaction import bind_socket, rotation_track
 from .kinematics import (
@@ -68,7 +69,16 @@ def make_contact(program, world, xyz, side, displacement, turn):
 
 
 def probe(
-    sampler, local, root, offsets, side, seed=51, steps=8, displacement=0.0, turn=0.0
+    sampler,
+    local,
+    root,
+    offsets,
+    side,
+    seed=51,
+    steps=8,
+    displacement=0.0,
+    turn=0.0,
+    movable=False,
 ):
     world = to_global(local)
     xyz = fk(world, offsets, root)
@@ -78,10 +88,20 @@ def probe(
     p, point, rotation, t, offset = make_contact(
         p, world, xyz, side, displacement, turn
     )
+    floor_bound = float(palm_clearance(p, sampler.rig).min())
+    shift = np.zeros(3)
+    if movable:
+        p, shift = lift_object(p, sampler.rig)
+        point = point + shift
     curves = bind_curves(p)
     raw = sampler.generate(curves, seed=seed, steps=steps)
     solved = project(raw, curves, sampler.rig, p)
     idx = TIPS[side]
+    angular = np.rad2deg(norm(rotvec(local[1:] @ tr(local[:-1]))))
+    source_max = float(angular.max(initial=0.0))
+    source_jerk = (
+        float(norm(np.diff(xyz, n=3, axis=0)).mean() * 1000) if len(local) > 3 else 0.0
+    )
 
     def measure(q, r):
         w = to_global(q[:, BODY73])
@@ -107,11 +127,29 @@ def probe(
             else 0.0,
             "below_mm": float(below.max() * 1000),
             "max_step": float(peak),
-            "jerk_mm": float(norm(np.diff(pos, n=3, axis=0)).mean() * 1000),
+            "jerk_mm": float(norm(np.diff(pos, n=3, axis=0)).mean() * 1000)
+            if len(q) > 3
+            else 0.0,
+            "peak_over_source_deg": max(0.0, float(peak) - source_max),
+            "finger_deg": float(
+                np.rad2deg(norm(rotvec(q[1:, 13:36] @ tr(q[:-1, 13:36])))).max(
+                    initial=0.0
+                )
+            )
+            if side == 1
+            else float(
+                np.rad2deg(norm(rotvec(q[1:, 40:63] @ tr(q[:-1, 40:63])))).max(
+                    initial=0.0
+                )
+            ),
         }
 
     result = {
         "frames": len(raw),
+        "source_max_step": source_max,
+        "source_jerk_mm": source_jerk,
+        "palm_floor_mm": floor_bound * 1000,
+        "moved_mm": float(shift[1] * 1000),
         "count": len(t),
         "side": side,
         "turn": turn,
@@ -139,7 +177,7 @@ def initialize(model):
 
 
 def one_shard(task):
-    s, items, steps, offset, angle = task
+    s, items, steps, offset, angle, movable = task
     out = []
     with np.load(s["cache"], allow_pickle=False) as z:
         body = indices(z["names"], z["parents"])
@@ -159,6 +197,7 @@ def one_shard(task):
             steps=steps,
             displacement=offset,
             turn=angle,
+            movable=movable,
         )
         out.append(dict(source=s["dataset"], key=clip["key"], **records))
     return out
@@ -183,17 +222,21 @@ def summary(rows):
         contacts=sum(v["count"] for v in rows),
         within_mm=sum(v["final"]["peak_mm"] <= 1.0 for v in rows),
         below=sum(v["contact_below_mm"] > 1.0 for v in rows),
+        shifted=sum(v["moved_mm"] > 0 for v in rows),
+        max_shift_mm=max(v["moved_mm"] for v in rows),
         **reduction,
     )
 
 
-def evaluate(index, checkpoint, dest, split, workers, first, steps, offset, angle):
+def evaluate(
+    index, checkpoint, dest, split, workers, first, steps, offset, angle, movable=False
+):
     shards = json.loads(index.read_text())["shards"]
     tasks = []
     for s in shards:
         items = [(j, c) for j, c in enumerate(s["clips"]) if c["split"] == split]
         if items:
-            tasks.append((s, items, steps, offset, angle))
+            tasks.append((s, items, steps, offset, angle, movable))
     if first:
         tasks = tasks[:first]
     if not tasks:
@@ -232,6 +275,7 @@ def evaluate(index, checkpoint, dest, split, workers, first, steps, offset, angl
                 "split": split,
                 "offset": offset,
                 "angle": angle,
+                "movable": movable,
                 "index": file_hash(index),
                 "checkpoint": file_hash(checkpoint),
                 "steps": steps,
@@ -252,4 +296,5 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--offset", type=float, default=0.0)
     parser.add_argument("--angle", type=float, default=0.0)
+    parser.add_argument("--movable", action="store_true")
     evaluate(**vars(parser.parse_args()))

@@ -87,14 +87,24 @@ def convert_arrays(data):
         take = slice(start, start + n)
         x = root[take].copy()
         x[:, ::2] -= x[0, ::2].copy()
-        a, r, k, t, metrics = shape_program(q[take], x, b[j, body_index], body_index)
+        speed = float(norm(np.diff(x, axis=0)).max(initial=0) * 30)
+        skip = "short" if n < 8 else "root_jump" if speed > 45 else ""
+        # Reject discontinuous trajectories before differentiation or float16
+        # encoding. Keep the source frame indices valid for all subsequent clips.
+        if skip:
+            a = np.zeros((n, len(VIEWS), STRIDE), np.float32)
+            r = np.zeros((n, len(VIEWS), 4), np.float32)
+            k = np.empty((0, 63), np.float32)
+            t = np.empty(0, np.int32)
+            metrics = [[0, None, None] for _ in VIEWS]
+        else:
+            a, r, k, t, metrics = shape_program(
+                q[take], x, b[j, body_index], body_index
+            )
         views.append(a)
         paths.append(np.column_stack((r.reshape(n, -1), x)))
         knots.append(k)
         times.append(t)
-        speed = float(norm(np.diff(x, axis=0)).max(initial=0) * 30)
-        # Invalid static or discontinuous tracks remain in the audit trail.
-        skip = "short" if n < 8 else "root_jump" if speed > 45 else ""
         if not np.isfinite(a).all() or np.abs(a).max() > 60000:
             raise ValueError(f"Ill-conditioned sample {entry['key']}")
         clips.append(
@@ -107,7 +117,9 @@ def convert_arrays(data):
                 "size": n,
                 "full": full,
                 "skip": skip,
-                "signature": signature(q[take][:, body_index], x),
+                "signature": entry["key"]
+                if skip
+                else signature(q[take][:, body_index], x),
                 "codec": metrics,
             }
         )
@@ -282,6 +294,8 @@ def build(ready, bank, index, workers=8, rig_file=None):
 
 def load_program(shard, clip_index, view=0, detail=False):
     record = shard["clips"][clip_index]
+    if record["skip"]:
+        raise ValueError("Skipped source has no training program")
     first = sum(v[0] for c in shard["clips"][:clip_index] for v in c["codec"])
     first += sum(v[0] for v in record["codec"][:view])
     interval = slice(first, first + record["codec"][view][0])

@@ -269,6 +269,7 @@ def project(
     frozen_upper=False,
     continuity=True,
     guard=True,
+    frozen_digits=False,
 ):
     """Resolve only executable constraints exactly; leave ordinary trajectory points soft.
 
@@ -360,9 +361,30 @@ def project(
             relax_limb(g, b, base, x[:, base, 1], 0.002 if floor else None)
     from .interaction import align, controls, errors
 
-    locked, orientations, _ = controls(program, curves)
+    locked, orientations, points = controls(program, curves)
     if locked.any():
         align(g, locked, orientations)
+        if continuity:
+            for j, tip in enumerate(TIPS[:2]):
+                if not locked[:, j].any():
+                    continue
+                base = BASES[j]
+                relax_limb(
+                    g,
+                    b,
+                    base,
+                    x[:, base, 1],
+                    0.002 if floor else None,
+                    limit=46.0,
+                    rounds=52,
+                    swivel=False,
+                )
+                lower = g[:, tip - 1]
+                step = tr(lower) @ g[:, tip]
+                g[:, tip] = lower @ ease_rotation(
+                    step, 46.0, rounds=24, fixed=locked[:, j]
+                )
+                g[locked[:, j], tip] = orientations[locked[:, j], j]
     if floor:
         actual = fk(g, b, root)
         if not frozen_upper:
@@ -418,12 +440,19 @@ def project(
             frozen_upper=frozen_upper,
             continuity=continuity,
             guard=False,
+            frozen_digits=frozen_digits,
         )
         output = _stable_chain(reference, output, rig, altered)
     if locked.any():
         output.marker_error, output.angle_error = errors(output, rig, curves, program)
         if floor:
+            from .clearance import clear_digits
+
+            if not frozen_digits and not frozen_upper and locked[:, :2].any():
+                clear_digits(output.local, rig, root, locked)
             xyz = rig.positions(output.local, root)
+            marker = final[:, TIPS] + vec(orientations, points)
+            output.grip_penetration = -float(marker[locked, 1].min(initial=0.0))
             for j, (lo, hi) in enumerate(((39, 63), (12, 36), (70, 73), (65, 68))):
                 low = xyz[locked[:, j], lo:hi, 1].min(initial=0.0)
                 output.grip_penetration = max(output.grip_penetration, -float(low))
@@ -458,4 +487,5 @@ def bind_object(program, joint, start, end, translations, local_point, rotations
         [*program.bindings, binding],
         sorted(set(program.events) | {start, end}),
         program.chart,
+        program.tracks.copy(),
     )

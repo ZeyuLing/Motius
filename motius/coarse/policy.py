@@ -94,7 +94,7 @@ def anchor_transform(program: Program, angle=0.0, offset=(0.0, 0.0, 0.0)):
         if b.get("space", "world") == "actor":
             bindings.append(b.copy())
         else:
-            path = np.asarray(b["track"], dtype=float)
+            path = np.array(b["track"], dtype=float, copy=True)
             path[:, 1:] = vec(r, path[:, 1:]) + d
             revised = dict(b, track=path.tolist())
             if "orientation" in b:
@@ -105,6 +105,12 @@ def anchor_transform(program: Program, angle=0.0, offset=(0.0, 0.0, 0.0)):
                     frames, r @ orientation(b["orientation"], frames)
                 )
             bindings.append(revised)
+    tracks = {}
+    for key, data in program.tracks.items():
+        independent = np.array(data, dtype=float, copy=True)
+        if key in ("Lfoot", "Rfoot"):
+            independent[:, 1:] = vec(r, independent[:, 1:]) + d
+        tracks[key] = independent.tolist()
     return Program(
         program.frames,
         program.times,
@@ -112,6 +118,7 @@ def anchor_transform(program: Program, angle=0.0, offset=(0.0, 0.0, 0.0)):
         bindings,
         program.events.copy(),
         program.chart + angle,
+        tracks,
     )
 
 

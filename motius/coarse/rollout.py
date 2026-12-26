@@ -90,12 +90,22 @@ def draw(
 
 
 def render(task):
-    key, z, sigma, program, diagnostic = task
+    key, z, sigma, program, diagnostic, stance = task
     p = decode(z, smooth=sigma)
+    if stance:
+        from .support import settle
+
+        p = settle(p)
     v, _ = level_for_sampling(prepare_draft(p))
     c = condition(v)
     d = descriptors(c, v[:, :4]) if diagnostic else None
-    return key, c, len(p.times), p.to_dict() if program else None, d
+    return (
+        key,
+        c,
+        len(p.times) + sum(len(v) for v in p.tracks.values()),
+        p.to_dict() if program else None,
+        d,
+    )
 
 
 def compile_tracks(
@@ -106,12 +116,13 @@ def compile_tracks(
     archive=False,
     diagnostic=False,
     bank=True,
+    settle=False,
 ):
     if not any((archive, diagnostic, bank)):
         raise ValueError("Select at least one output format")
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    stamp = {"source": file_hash(source), "smooth": smooth}
+    stamp = {"source": file_hash(source), "smooth": smooth, "settle": settle}
     with np.load(source, allow_pickle=False) as z:
         codes, keys = z["sketches"], z["keys"]
         stamp["recipe"] = json.loads(z["recipe"].item())
@@ -127,7 +138,7 @@ def compile_tracks(
         # Limit queued results too, especially when the first clips are long.
         for a in range(0, len(codes), 4096):
             tasks = (
-                (keys[i], codes[i], smooth, archive, diagnostic)
+                (keys[i], codes[i], smooth, archive, diagnostic, settle)
                 for i in range(a, min(len(codes), a + 4096))
             )
             for key, c, n, d, stats in pool.map(render, tasks, chunksize=12):
@@ -226,6 +237,7 @@ if __name__ == "__main__":
     a.add_argument("--workers", type=int, default=8)
     a.add_argument("--smooth", type=float, default=0.65)
     a.add_argument("--archive", action="store_true")
+    a.add_argument("--settle", action="store_true")
     a.add_argument("--diagnostic", action="store_true")
     a.add_argument("--no-bank", dest="bank", action="store_false")
     args = vars(cli.parse_args())

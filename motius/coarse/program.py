@@ -183,6 +183,7 @@ class Program:
     bindings: list[dict] = field(default_factory=list)
     events: list[int] = field(default_factory=list)
     chart: float = 0.0
+    tracks: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.chart = float(self.chart)
@@ -207,6 +208,13 @@ class Program:
         for t in self.events:
             if not isinstance(t, (int, np.integer)) or not 0 <= t < self.frames:
                 raise ValueError("Invalid event frame")
+        for j, track in self.tracks.items():
+            if j not in EFFECTORS:
+                raise ValueError("Independent track must name a wrist or ankle")
+            sample_track(track, np.array([0]))
+            time = np.asarray(track)[:, 0]
+            if time[0] < 0 or time[-1] >= self.frames or np.any(time != np.rint(time)):
+                raise ValueError("Track times must be frame indices on this program")
         intervals = {j: [] for j in EFFECTORS}
         for b in self.bindings:
             if (
@@ -277,6 +285,7 @@ class Program:
             d.get("bindings", []),
             d.get("events", []),
             d.get("chart", 0.0),
+            d.get("tracks", {}),
         )
 
     def to_dict(self):
@@ -288,6 +297,11 @@ class Program:
             "bindings": self.bindings,
             "events": [int(t) for t in self.events],
             "chart": self.chart,
+            **(
+                {"tracks": {k: np.asarray(v).tolist() for k, v in self.tracks.items()}}
+                if self.tracks
+                else {}
+            ),
         }
 
     @classmethod
@@ -363,6 +377,15 @@ class Program:
         Component-wise shape-preserving tangents depend on the axes. Merely
         rotating the knots can otherwise change speeds and contact paths.
         """
+        out = self._base_tracks(t)
+        for name, track in self.tracks.items():
+            j = EFFECTORS.index(name)
+            out[:, 9 + 3 * j : 12 + 3 * j] = sample_track(
+                track, t, chart=self.chart if j >= 2 else 0.0
+            )
+        return out
+
+    def _base_tracks(self, t):
         if not self.chart:
             return interpolate(self.times, self.values, t).astype(np.float32)
         r = heading(self.chart)

@@ -221,5 +221,6 @@ def refine(
         auto_support=support,
         soft=soft,
         floor=floor,
+        frozen_digits=bool(fingers),
     )
     return Animation(program, c, raw, result, sampler.rig)

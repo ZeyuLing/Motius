@@ -95,3 +95,15 @@ python -m motius.coarse.train local/index.json adapted --init refiner/ema.pt --m
 The author is optional. To use external drafts directly, prepare a JSON mapping from unique prompt IDs to compiled programs and run `python -m motius.coarse.weak drafts.json local/drafts.npz`. Keep every related prompt and asset on the same side of each split.
 
 Paired supervision comes from a motion and its own inverse program. Independently generated drafts receive supervision on observable task coordinates, with the paired model as a soft reference for unconstrained rotations. Never use a different performance as a framewise label for a text-generated draft. The alternative retrieval path in `match` and `policy` follows the selected program's own fine label. Empirical distribution checks remain necessary when changing prompts, authors, guidance or decoding settings.
+
+### Independent tracks and rigid objects
+
+An optional `tracks` mapping overrides the corresponding wrist or ankle component with its own XYZ key times. Accepted keys are `Lhand`, `Rhand`, `Lfoot` and `Rfoot`. Use the same coordinate conventions as the original tracks. Explicit bindings are applied last. An ankle adjustment therefore leaves all wrist, torso and root values untouched. Use `--settle` on both `author` and `rollout compile` when the sampled ankle tracks are noisy. The option is off by default because standing and deliberate sliding need different treatment.
+
+`shaft.shaft` binds a cylinder with known endpoints to one or two hands. It estimates the missing roll from reference wrist orientations and keeps each grasp transform constant. Optional hand axes specify the cylinder direction in each wrist frame. The two endpoint tracks must have equal length over time. Rigid marker accuracy does not imply finger contact with the object surface.
+
+The solver can adjust free fingers to avoid the ground under a locked palm. User-provided finger keys disable this adjustment. Call `clearance.palm_clearance` to check the rigid portion of a grip before inference. `clearance.lift_object` is an explicit alternative for one movable object. It returns a new program and a single translation to apply to the object. A fixed scene never moves automatically.
+
+### Distribution audit
+
+Pass descriptor archives, a fixed reference population and a JSON mapping of query IDs to source groups to `python -m motius.coarse.compare left.npz right.npz scale.npz groups.json audit.json`. The first two archives must be paired by ID. Compute each archive with `distribution` or the diagnostic option of `rollout compile`. Keep clips from one asset in the same group. The linear and random Fourier probes are cross-fitted on the groups. Intervals resample groups of held-out predictions. A probe near chance cannot establish equality. The normalized transport distances depend on the supplied scale population. They do not test whether a movement follows its caption.
