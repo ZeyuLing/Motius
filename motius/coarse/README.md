@@ -27,6 +27,10 @@ The world is Y-up, +Z forward, in metres at 30 fps. Frame numbers start at zero.
 * A rigid object has translation keys, optional rotation keys in XYZW order and a list of grips. Each grip specifies `joint`, `start`, `end`, the socket `point` in object coordinates and optionally `grip` (the joint quaternion in object coordinates) and `offset` (the contact point in joint coordinates). A nonzero offset requires an orientation. For rigid two-handed interaction both grips share the same object track. The compiler retains the object origin keys. A noncentral socket also retains its local point and the carrier rotation. The compiler evaluates both at a common time before applying the wrist transform. Keep the original object specification to edit the scene itself.
 * The compiled format for shared knots stores `frames`, `times`, `values`, `bindings`, `events` and the interpolation chart. Independent tracks store a `tracks-v1` format tag and the sparse tracks in place of the shared times and values. Each knot has 21 core values or 63 with details. Curve execution always gives `[T,63]`. Finger controls, when supplied, are separate named tracks of local XYZW keys executed on the output joints. The 73-joint target has no expression blendshapes.
 
+The parser is strict by default. When an external writer omits the final closing bracket of one array, `compile --repair-array` tries one insertion at a mapping boundary and reports the character offset. Ambiguous repairs fail. Retain the original response for auditing.
+
+For unbound wrists near the inner reach limit, a straight blend can fold the elbow through an unstable orientation. The solver checks for sharp joint turns there and proposes rotations in a short neighborhood. It requires a lower peak angle, no increase in summed wrist error, wrist velocity error or positional jerk, and clearance of the floor. Explicit wrist targets stay fixed.
+
 ## Inference and editing
 
 ```bash

@@ -54,6 +54,11 @@ def cli():
         "compile",
         help="Compile track JSON, attach props and optionally change the clock",
     )
+    a.add_argument(
+        "--repair-array",
+        action="store_true",
+        help="Allow a single unambiguous missing ] and report its offset",
+    )
     a.add_argument("source", type=Path)
     a.add_argument("output", type=Path)
     a.add_argument(
@@ -132,7 +137,7 @@ def cli():
             frames=opt.frames,
         )
     else:
-        p = load_program(opt.source)
+        p = load_program(opt.source, repair=getattr(opt, "repair_array", False))
         if opt.objects:
             p = scene(p, json.loads(opt.objects.read_text()))
         if opt.action == "refine":

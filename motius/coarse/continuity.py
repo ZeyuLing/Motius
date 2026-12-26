@@ -299,3 +299,99 @@ def relax_limb(
             swing[hit] = np.eye(3)
         upper[:] = swing @ matrix(0.105 * ma) @ upper
         lower[:] = swing @ matrix(0.105 * mb) @ lower
+
+
+def soften_fold(parent, rotations, bones, start, goal, free, clearance, floor=True):
+    """Try a proximal correction of a folded wrist in a free interval.
+
+    Near full flexion the reachable wrist sphere has an inner boundary.
+    A straight blend of two feasible objectives can intersect this sphere
+    and flip the elbow. Minimize local rotation increments jointly with
+    robust position and velocity errors, keeping the hand frame unchanged.
+    Reject candidates that would trade away tracking, smoothness or clearance.
+    """
+    if len(start) < 3 or not free.any():
+        return None
+    first, second = bones
+    length = norm(first) + norm(second)
+    if length < 1e-5:
+        return None
+    upper, lower, hand = np.moveaxis(rotations, 1, 0)
+    raw_a, raw_b = upper, lower
+    target = goal - start
+    offset = vec(upper, first) + vec(lower, second)
+    gap = norm(offset) - abs(norm(first) - norm(second))
+    near = (gap < 0.20 * length) & free
+    if not near.any():
+        return None
+
+    def relative(a, b):
+        parents = np.stack((parent, a, b), 1)
+        local = tr(parents) @ np.stack((a, b, hand), 1)
+        return parents, rotvec(local[1:] @ tr(local[:-1]))
+
+    def cost(a, b, delta):
+        elbow = vec(a, first)
+        wrist = elbow + vec(b, second)
+        error = wrist - target
+        xyz = start[:, None] + np.stack((elbow, wrist), 1)
+        return np.array(
+            [
+                norm(delta).max(),
+                norm(error).sum(),
+                norm(np.diff(error, axis=0)).sum(),
+                norm(np.diff(xyz, n=3, axis=0)).sum(),
+            ]
+        )
+
+    parents, delta = relative(upper, lower)
+    spike = (norm(delta).max(-1) > np.deg2rad(48)) & (near[1:] | near[:-1])
+    if not spike.any():
+        return None
+    best = cost(upper, lower, delta)
+    region = maximum_filter1d(np.r_[False, spike] | np.r_[spike, False], 7)
+    valid = region & free
+    scale = 0.06 * length
+
+    def clipped(v):
+        return v * np.minimum(1.0, scale / np.maximum(1e-7, norm(v)))[:, None]
+
+    stiffness = 9.0 / length**2
+    rate = 0.8 / (6 + 2.6 * stiffness * (norm(first) ** 2 + norm(second) ** 2))
+    for _ in range(70):
+        excess = np.maximum(0.0, norm(delta) - np.deg2rad(37))
+        if excess.max() < 0.001:
+            break
+        force = excess[..., None] * unit(delta)
+        diff = np.zeros((len(start), 3, 3))
+        diff[:-1] += force
+        diff[1:] -= force
+        world = vec(parents, diff)
+        x, y = vec(upper, first), vec(lower, second)
+        e = x + y - target
+        velocity = 0.4 * clipped(np.diff(e, axis=0))
+        gradient = clipped(e)
+        gradient[:-1] -= velocity
+        gradient[1:] += velocity
+
+        def step(a, old, torque, axis, grad):
+            update = (
+                torque - stiffness * np.cross(axis, grad) - 0.05 * rotvec(a @ tr(old))
+            )
+            return matrix(rate * update) @ a
+
+        a = step(upper, raw_a, world[:, 0] - world[:, 1], x, gradient)
+        b = step(lower, raw_b, world[:, 1] - world[:, 2], y, gradient)
+        ok = valid.copy()
+        if floor:
+            h = start[:, 1] + vec(a, first)[:, 1]
+            # Global hand attitude is fixed. All finger heights translate
+            # exactly with the wrist, including the non-body end sites.
+            ok &= (h >= 0.002) & (h + vec(b, second)[:, 1] >= clearance)
+        upper = np.where(ok[:, None, None], a, upper)
+        lower = np.where(ok[:, None, None], b, lower)
+        parents, delta = relative(upper, lower)
+    post = cost(upper, lower, delta)
+    if post[0] >= best[0] - 1.0e-4 or (post[1:] > best[1:] + 1.0e-7).any():
+        return None
+    return valid, tr(parent) @ upper, tr(upper) @ lower, tr(lower) @ hand

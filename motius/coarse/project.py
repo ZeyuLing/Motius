@@ -262,6 +262,43 @@ def _stable_chain(reference, adjusted, rig, altered):
     return adjusted
 
 
+def _free_arms(output, rig, floor):
+    """Leave every bound wrist and all other chains bitwise intact."""
+    from .continuity import soften_fold
+
+    action = output.local
+    full = None
+    for j in range(2):
+        base, tip = BASES[j], TIPS[j]
+        idx = BODY73[base : tip + 1]
+        rot = action[:, idx].astype(float)
+        cosine = (np.sum(rot[1:] * rot[:-1], axis=(-1, -2)) - 1) * 0.5
+        if not (cosine < np.cos(np.radians(48))).any():
+            continue
+        if full is None:
+            g = to_global(action[:, BODY73].astype(float))
+            full = rig.positions(action, output.root)
+        lo, hi = ((39, 63), (12, 36))[j]
+        allowance = np.maximum(0.043, full[:, lo, 1] - full[:, lo:hi, 1].min(1) + 0.002)
+        result = soften_fold(
+            g[:, base - 1],
+            g[:, base : tip + 1],
+            rig.body[base + 1 : tip + 1],
+            full[:, idx[0]],
+            output.goals[:, j],
+            ~output.required[:, j],
+            allowance,
+            floor,
+        )
+        if result is None:
+            continue
+        use, *local = result
+        for k, value in zip(idx, local):
+            action[use, k] = value[use]
+        final = rig.positions(action[use], output.root[use])[:, lo]
+        output.residual[use, j] = norm(final - output.goals[use, j])
+
+
 def project(
     local,
     curves,
@@ -489,6 +526,8 @@ def project(
             prop_offset=prop_offset,
         )
         output = _stable_chain(reference, output, rig, altered)
+    if guard and continuity and 0 < soft < 1 and not frozen_upper:
+        _free_arms(output, rig, floor)
     if locked.any():
         if floor and not frozen_digits and not frozen_upper and locked[:, :2].any():
             from .clearance import clear_digits

@@ -623,3 +623,68 @@ def test_retime_preserves_adjacent_beats():
     np.testing.assert_allclose(
         q.execute()[q.events], p.execute()[clock[q.events].astype(int)], atol=2e-6
     )
+
+
+def test_external_program_single_array_repair(tmp_path):
+    from motius.coarse.api import parse_json
+
+    _, _, _, q = synthetic()
+    path = tmp_path / "program.json"
+    text = json.dumps(q.to_dict())
+    at = text.index(']], "') + 1
+    broken = text[:at] + text[at + 1 :]
+    path.write_text(broken)
+    with pytest.raises(json.JSONDecodeError):
+        load_program(path)
+    with pytest.warns(UserWarning, match=f"character {at} "):
+        p = load_program(path, repair=True)
+    np.testing.assert_allclose(p.execute(), q.execute(), atol=1e-6)
+    assert parse_json(text, repair=True)[1] is None
+    for v in [
+        '{"x": [[1], "y": [[2]}',
+        '{"x": [1,]}',
+        '{"x": [[1], "y": }',
+        '{"x": 1, "y": .3}',
+    ]:
+        with pytest.raises(json.JSONDecodeError):
+            parse_json(v, repair=True)
+
+
+def test_inner_reach_proximal_step_keeps_hard_frames():
+    from motius.coarse.continuity import soften_fold
+
+    n = 11
+    parent = np.broadcast_to(np.eye(3), (n, 3, 3))
+    start = np.zeros((n, 3))
+    start[:, 1] = 0.8
+    goal = start + [0.0, 0.0, 0.05]
+    bones = np.array([[0.0, 0.0, 0.30], [0.0, 0.0, 0.25]])
+    angles = np.zeros(n)
+    angles[5] = 1.8
+    a = heading(angles)
+    b = heading(angles + np.pi)
+    free = np.ones(n, bool)
+    free[4] = False
+    result = soften_fold(
+        parent, np.stack([a, b, parent], axis=1), bones, start, goal, free, 0.043
+    )
+    assert result is not None
+    use, upper, lower, hand = result
+    assert not use[4] and use[5]
+    np.testing.assert_allclose(upper[4], a[4])
+    np.testing.assert_allclose(upper @ lower @ hand, parent, atol=1e-6)
+    error = norm(vec(upper, bones[0]) + vec(upper @ lower, bones[1]) + start - goal)
+    assert error.sum() < norm(vec(a, bones[0]) + vec(b, bones[1]) + start - goal).sum()
+    free[:] = False
+    assert (
+        soften_fold(
+            parent, np.stack([a, b, parent], axis=1), bones, start, goal, free, 0.043
+        )
+        is None
+    )
+    assert (
+        soften_fold(
+            parent, np.stack([a, a, parent], axis=1), bones, start, goal, ~free, 0.043
+        )
+        is None
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,9 +18,43 @@ from .program import Program, observed
 from .project import Result, project
 
 
-def load_program(path):
+def parse_json(source, *, repair=False):
+    """Parse a JSON program. Opt in to one unambiguous missing closing bracket.
+
+    Only a closing square bracket before a mapping boundary can be inserted.
+    No values, strings, event times or digits are inferred. Return the offset
+    for auditing. The caller must still validate the parsed motion.
+    """
+    import re
+
+    try:
+        return json.loads(source), None
+    except json.JSONDecodeError:
+        if not repair:
+            raise
+        candidates = []
+        for m in re.finditer(r'\](?=\s*(?:\}|,\s*"))', source):
+            pos = m.end()
+            try:
+                data = json.loads(source[:pos] + "]" + source[pos:])
+            except json.JSONDecodeError:
+                continue
+            candidates.append((data, pos))
+            if len(candidates) > 1:
+                break
+        if len(candidates) != 1:
+            raise
+        data, pos = candidates[0]
+        return data, pos
+
+
+def load_program(path, *, repair=False):
     """Read either a compiled program or independent JSON tracks."""
-    data = json.loads(Path(path).read_text())
+    data, offset = parse_json(Path(path).read_text(), repair=repair)
+    if offset is not None:
+        warnings.warn(
+            f"Inserted one missing ] at character {offset} in {path}", stacklevel=2
+        )
     if "values" in data or data.get("format") == "tracks-v1":
         p = Program.from_dict(data)
         return scene(p, data["objects"]) if data.get("objects") else p
