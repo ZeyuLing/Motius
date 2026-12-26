@@ -55,6 +55,11 @@ def load_program(path, *, repair=False, palms=None):
         warnings.warn(
             f"Inserted one missing ] at character {offset} in {path}", stacklevel=2
         )
+    return compile_program(data, palms=palms)
+
+
+def compile_program(data, *, palms=None):
+    """Decode tracks or an already compiled program, preserving scene bindings."""
     if "values" in data or data.get("format") == "tracks-v1":
         if palms:
             raise ValueError(
@@ -224,6 +229,45 @@ class Animation:
         )
 
 
+def execution(
+    program,
+    rig=None,
+    *,
+    authored=False,
+    hip_drop=0.0,
+    literal=False,
+    floor=True,
+    level=None,
+):
+    """Return world controls, sampling controls and the inverse root rotation.
+
+    Every producer of author supervision uses the same function as inference.
+    The inverse affects playback only and never becomes a learned input.
+    """
+    if any(b.get("palm_support") for b in program.bindings):
+        authored = True
+    if (hip_drop or literal) and not authored:
+        raise ValueError(
+            "Use the hip offset only with the author coordinate conversion"
+        )
+    c = (
+        prepare_draft(
+            program,
+            hip_drop,
+            floor=0.035 if floor else None,
+            rig=rig,
+            literal=literal,
+        )
+        if authored
+        else bind_curves(program)
+    )
+    normalize = authored if level is None else level
+    if normalize:
+        staged, inverse = level_for_sampling(c)
+        return c, staged, inverse
+    return c, c, None
+
+
 def refine(
     sampler,
     program: Program,
@@ -240,30 +284,18 @@ def refine(
     **sampling,
 ):
     """The only learned condition is computed from the executable tracks."""
-    if any(b.get("palm_support") for b in program.bindings):
-        authored = True
-    if (hip_drop or literal) and not authored:
-        raise ValueError(
-            "Use the hip offset only with the author coordinate conversion"
-        )
-    c = (
-        prepare_draft(
-            program,
-            hip_drop,
-            floor=0.035 if floor else None,
-            rig=sampler.rig,
-            literal=literal,
-        )
-        if authored
-        else bind_curves(program)
+    c, staged, inverse = execution(
+        program,
+        sampler.rig,
+        authored=authored,
+        hip_drop=hip_drop,
+        literal=literal,
+        floor=floor,
+        level=level,
     )
-    normalize = authored if level is None else level
-    if normalize:
-        staged, inverse = level_for_sampling(c)
-        raw = sampler.generate(staged, **sampling)
+    raw = sampler.generate(staged, **sampling)
+    if inverse is not None:
         raw[:, 0] = inverse @ raw[:, 0]
-    else:
-        raw = sampler.generate(c, **sampling)
     operands = local_keys(raw, sampler.rig, fingers) if fingers else raw
     result = project(
         operands,

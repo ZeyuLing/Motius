@@ -171,3 +171,49 @@ Use this opt-in conversion for a text author's hand supports on level ground. A 
 The program keeps the original editable tracks and inclusive frame numbers. Before denoising, the compiler adjusts translation and pitch for reach using the target bone lengths. This conversion can substantially change a physically impossible silhouette. After denoising, exact FK, hand orientation and finger clearance are checked on the sampled frames. The geometric proxy does not establish skin contact or dynamic balance.
 
 Use the same coordinate convention in `weak` and `refine`. For legacy programs with a virtual handle above the hip midpoint, `--hip-drop` sets the vertical offset in metres. `--literal-wrists` preserves the corresponding wrist world positions. Palm supports use this conversion automatically. Export `Rig.as_dict()` as JSON for `weak --rig` when training with supported palms. The rig never becomes a conditioning token.
+
+## Replay a text writer through the inference compiler
+
+Use [native.py](native.py) when the deployed author writes independent JSON tracks.
+It fixes the writer prompt, the conversion from its virtual hip handle, optional
+palm policy, sampling chart and integrity checks. This prompt describes one
+short shot at a time. Long programs can still be passed to the sampler directly.
+
+For online generation, set `write` to a callable accepting a single string and
+returning the unmodified response string in a fresh context. Supply a unique
+writer ID for each model, decoding configuration and context policy.
+
+```python
+from motius.coarse.native import Recipe
+
+recipe = Recipe("my-writer-v1", repair=True)
+animation, reply = recipe.run(caption, write, sampler, steps=8, seed=460)
+animation.save("take.npz")
+record = dict(reply, key=key, asset=asset, split="train", caption=caption)
+```
+
+For a large offline job, start from a JSONL file with a unique motion key, source
+asset ID, split and caption in every row. Use the same caption selection rule
+as the intended deployment. For each job send **only** the prompt to the writer.
+Keep the other fields locally. Add the raw reply as `response` and the SHA-256
+of its UTF-8 bytes as `response_sha`. Keep unsuccessful attempts separately.
+The following commands generate requests and validate completed replies locally.
+
+```bash
+python -m motius.coarse.native requests captions.jsonl requests.jsonl --writer my-writer-v1
+python -m motius.coarse.native build replies.jsonl native-train --writer my-writer-v1 --repair-array --rig rig.json --index local/index.json
+```
+
+The index checks each key and its asset against the requested split. Use
+`Rig.as_dict()` to write the output skeleton as JSON. If support on a flat floor
+is part of the writer contract, set the same `palms` mode on the recipe and
+`--palm-support` on the build command. Each bank contains the editable programs,
+a receipt with digests, and a contiguous observation array. The train archive
+can go directly into `--drafts`. Repeated draws use separate banks. The draft
+loader rejects non-training splits marked in such an archive.
+
+A byte match establishes that the same program gives the same observations.
+It cannot establish that different authors or prompt populations give the
+same distribution. Recheck the input population after changing the author,
+prompt, support policy or caption mix. The response digests detect accidental
+edits. Retain provider records to verify the actual writer identity.

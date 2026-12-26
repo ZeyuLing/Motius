@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+
 from motius.coarse.adapt import bind_curves, fair, level_for_sampling
 from motius.coarse.api import Animation, invert, load_program, read_motion
 from motius.coarse.edit import compose, local_keys, lock_upper, resize, retime
@@ -744,3 +745,79 @@ def test_inferred_palm_needs_relation_and_floor(tmp_path):
         np.testing.assert_allclose(
             data["observations"], condition(level_for_sampling(c)[0]), atol=1.0e-6
         )
+
+
+def test_live_and_offline_writer_share_input(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+
+    from motius.coarse.native import Recipe, build, jobs, lines, request
+    from motius.coarse.program import condition
+    from motius.coarse.weak import DraftBank
+
+    rig, loc, _, _ = synthetic(31)
+    caption = "Lean, reach and turn on the last beat."
+    row = {"key": "once", "asset": "actor", "split": "train", "caption": caption}
+    recipe = Recipe("writer-v1-greedy", palms="plant")
+    raw = {
+        "frames": 31,
+        "root": [[0, 0, 0.52, 0], [30, 0, 0.52, 0.16]],
+        "body": [[0, 0, 58, 0]],
+        "arms": [[[0, 0.28, -0.46, 0.37]], [[0, -0.28, 0.08, 0.37]]],
+        "feet": [[[0, 0.13, 0.076, 0]], [[0, -0.12, 0.076, 0.1]]],
+        "relations": [["Lhand", 6, 21], ["Rhand", 7, 20], ["Lfoot", 0, 29]],
+    }
+    seen = []
+
+    def policy(text):
+        assert text == request(caption)
+        return json.dumps(raw)
+
+    def predict(curves):
+        seen.append(condition(curves))
+        return loc.copy()
+
+    sampler = SimpleNamespace(rig=rig, generate=predict)
+    take, receipt = recipe.run(caption, policy, sampler, strict=False)
+    (task,) = jobs([row], recipe.writer, "train")
+    assert task["prompt"] == request(caption)
+    record = {**task, **receipt}
+    dest = tmp_path / "training"
+    info = build(iter([record]), dest, rig, recipe, allow={"once": "actor"})
+    assert info["clips"] == 1 and info["frames"] == 31
+    buf = DraftBank(dest / "train.npz", "cpu")
+    np.testing.assert_array_equal(buf.x.numpy(), seen[0])
+    (stored,) = lines(dest / "programs.jsonl.gz")
+    assert hashlib.sha256(seen[0]).hexdigest() == stored["observation_sha"]
+    recovered = Program.from_dict(stored["program"])
+    np.testing.assert_array_equal(recovered.execute(), take.program.execute())
+    with pytest.raises(ValueError, match="recipe"):
+        recipe.run(caption, policy, sampler, hip_drop=0.0)
+    with pytest.raises(FileExistsError):
+        build([record], dest, rig, recipe)
+    for bad in (
+        {"writer": "v2"},
+        {"caption": "other"},
+        {"key": "new"},
+        {"asset": "new"},
+        {"split": "valid"},
+        {"response": "{}"},
+        {"request_sha": "other"},
+        {"prompt": "other"},
+    ):
+        with pytest.raises(ValueError):
+            build(
+                [{**record, **bad}],
+                tmp_path / "broken",
+                rig,
+                recipe,
+                allow={"once": "actor"},
+            )
+        assert not (tmp_path / "broken").exists()
+    with pytest.raises(ValueError, match="duplicate"):
+        build([record, record], tmp_path / "broken", rig, recipe)
+    assert not (tmp_path / "broken").exists()
+    hold = tmp_path / "hold"
+    build([{**record, "split": "test"}], hold, rig, recipe, split="test")
+    with pytest.raises(ValueError, match="train"):
+        DraftBank(hold / "test.npz", "cpu")

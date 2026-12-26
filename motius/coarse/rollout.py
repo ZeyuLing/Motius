@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .adapt import level_for_sampling, prepare_draft
+from .api import execution
 from .distribution import descriptors
 from .pack import atomic, encode, file_hash
 from .program import condition
@@ -117,7 +117,7 @@ def render(task):
         from .support import settle
 
         p = settle(p)
-    v, _ = level_for_sampling(prepare_draft(p))
+    _, v, _ = execution(p, authored=True)
     c = condition(v)
     d = descriptors(c, v[:, :4]) if diagnostic else None
     return (

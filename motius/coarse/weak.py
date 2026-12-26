@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .adapt import level_for_sampling, prepare_draft
+from .api import execution
 from .flow import BODY_DIM, STATE, standardize
 from .objective import masked, project6
 from .pack import file_hash
@@ -27,8 +27,8 @@ def collect(programs, destination, hip_drop=0.0, *, rig=None, literal=False):
     for key, prog in programs:
         if prog.frames < 3:
             raise ValueError("Need three frames to train on dynamics")
-        c, _ = level_for_sampling(
-            prepare_draft(prog, hip_drop, rig=rig, literal=literal)
+        _, c, _ = execution(
+            prog, rig, authored=True, hip_drop=hip_drop, literal=literal
         )
         tracks.append(condition(c))
         keys.append(key)
@@ -51,6 +51,8 @@ class DraftBank:
         self.other = DraftBank(secondary, device) if secondary else None
         self.fraction = fraction
         with np.load(path, allow_pickle=False) as z:
+            if "split" in z and z["split"].item() != "train":
+                raise ValueError("Draft supervision must come from the train split")
             sizes, x, keys = z["sizes"], z["observations"], z["keys"]
         if (
             x.shape != (sizes.sum(), CONDITION)
