@@ -175,6 +175,35 @@ The fraction `start / steps` controls how much of a paired source sketch is pres
 
 For a compatible articulated hand, `grasp.grasp_shaft` adds a power grip to `shaft.shaft`. Supply the shaft radius in metres, reference wrist rotations, and optionally the shoulder, elbow and wrist positions for each arm. The solver optimizes axial roll and arm swivel, closes the fingers around the cylinder and blends the pose outside the grip. Its geometric check uses finger capsules. Validate against the character and prop meshes separately when available.
 
+### Upper-body edits on a fixed walk
+
+Use `upper.lock_lower(base_local, proposed_local)` to keep the original pelvis
+and leg channels exactly. It re-expresses the first spine rotation in the
+retained pelvis frame. The public layer functions expect Vicon73 local
+matrices shaped `[T,73,3,3]`, world root positions `[T,3]` in metres and
+executed controls `[T,63]`. The walk remains on the original clock.
+
+When an upper-body edit specifies both wrists and both elbow cues throughout,
+`upper.free_upper(base_local, proposed_local, root, curves, canonical)`
+fits the two arms on the authoring skeleton. A banded solve shares cue
+disagreement across the shoulder and elbow. Analytic closure prioritizes the
+wrist trajectory, maintains segment lengths and retains the predicted global
+wrist orientation. The head and the finger joints keep the proposed edit.
+For an unbound performance, replay the returned local rotations on a
+proportional variant to preserve pose. Its world wrist path will change.
+
+To hold explicit wrist targets on a fixed body, use
+`upper.place_arms(local, root, curves, target)` on the target rig. The root
+and torso cannot move in this operation. Strict execution raises if a wrist
+miss exceeds 0.1 mm. For diagnostics, `strict=False` returns the closest
+reach projection and the per-frame wrist residual, elbow residual, radial
+reach shortfall and collar rotation change. Each array is shaped `[T,2]`
+in left and right order. Distances are in metres and rotations in degrees.
+Reachability alone does not imply comfortable posture or collision clearance.
+For a movable object, a grounded prop or shared whole-body corrections use
+the interaction and retargeting operations instead. Ordinary refinement does
+not invoke this edit.
+
 ### Replicas and resumption
 
 Use a fresh replica destination and preserve the receipt hash printed by export.
