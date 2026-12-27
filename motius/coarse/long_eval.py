@@ -15,6 +15,7 @@ from .flow import STATE, standardize
 from .kinematics import TIPS
 from .objective import Positions
 from .pack import atomic, encode, file_hash
+from .recurrence import Recurrence
 from .sample import Sampler, solve
 from .space import change_state, moving
 
@@ -93,7 +94,17 @@ def summary(rows):
 
 
 @torch.inference_mode()
-def bench(model, cases, modes, window=128, overlap=48, steps=8, seed=91, detail=False):
+def bench(
+    model,
+    cases,
+    modes,
+    window=128,
+    overlap=48,
+    steps=8,
+    seed=91,
+    detail=False,
+    recurrence=0.0,
+):
     fk = Positions(model.rig.body).to(model.stats["cm"].device)
     out = {m: [] for m in modes}
     generator = torch.Generator(device=fk.bones.device).manual_seed(seed)
@@ -107,6 +118,9 @@ def bench(model, cases, modes, window=128, overlap=48, steps=8, seed=91, detail=
         c = standardize(c, model.stats)
         valid = torch.ones(1, len(v), device=c.device, dtype=torch.bool)
         noise = torch.randn(1, len(v), STATE, device=c.device, generator=generator)
+        if recurrence:
+            memory = Recurrence(window, patch=model.net.cfg.patch, strength=recurrence)
+            noise = memory.apply(c[0], noise[0])[None]
         q = torch.as_tensor(path, device=c.device)[None]
         y = to_world(fk(gt), q) + q[:, :, None, -3:]
         for mode in modes:
@@ -136,7 +150,9 @@ def bench(model, cases, modes, window=128, overlap=48, steps=8, seed=91, detail=
     return out
 
 
-def main(index, model, output, minimum, split, device, modes, first, steps):
+def main(
+    index, model, output, minimum, split, device, modes, first, steps, recurrence=0.0
+):
     table = json.loads(index.read_text())
     for s in table["shards"]:
         for c in s["clips"]:
@@ -149,7 +165,7 @@ def main(index, model, output, minimum, split, device, modes, first, steps):
         raise ValueError("No long cases")
     start = time.monotonic()
     sampler = Sampler.load(model, device)
-    data = bench(sampler, cases, modes, steps=steps)
+    data = bench(sampler, cases, modes, steps=steps, recurrence=recurrence)
     aggregates = {m: summary(r) for m, r in data.items()}
     print(
         output.name,
@@ -166,6 +182,7 @@ def main(index, model, output, minimum, split, device, modes, first, steps):
                 "model": file_hash(model),
                 "split": split,
                 "steps": steps,
+                "recurrence": recurrence,
                 "summary": aggregates,
                 "records": data,
             }
@@ -183,4 +200,5 @@ if __name__ == "__main__":
     cli.add_argument("--modes", nargs="+", default=["independent", "joint", "history"])
     cli.add_argument("--first", type=int, default=0)
     cli.add_argument("--steps", type=int, default=8)
+    cli.add_argument("--recurrence", type=float, default=0.0)
     main(**vars(cli.parse_args()))

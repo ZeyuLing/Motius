@@ -91,6 +91,12 @@ def cli():
     )
     a.add_argument("--window", type=int, default=128)
     a.add_argument("--overlap", type=int, default=48)
+    a.add_argument(
+        "--recurrence",
+        type=float,
+        default=0.0,
+        help="Couple distant matching motion phrases (0 to 1)",
+    )
     a.add_argument("--seed", type=int, default=42)
     a.add_argument(
         "--authored",
@@ -170,6 +176,7 @@ def cli():
                 steps=opt.steps,
                 window=opt.window,
                 overlap=opt.overlap,
+                recurrence=opt.recurrence,
                 strict=not opt.allow_residual,
                 floor=not opt.no_floor,
                 support=not opt.no_support,

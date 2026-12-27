@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from .flow import STATE, Config, MotionFlow, context, standardize
 from .kinematics import Rig
+from .recurrence import Recurrence
 from .space import change_state, moving
 
 
@@ -210,7 +211,7 @@ class Sampler:
         return cls(net.to(device).eval(), stats, Rig(**weights["rig"]))
 
     @torch.no_grad()
-    def generate(self, curves, seed=42, **kwargs):
+    def generate(self, curves, seed=42, *, recurrence=0.0, **kwargs):
         from .program import condition
 
         device = self.stats["cm"].device
@@ -223,9 +224,15 @@ class Sampler:
             generator=torch.Generator(device=device).manual_seed(seed),
         )
         c, basis = moving(c, self.net.cfg.moving_frames)
+        c = standardize(c, self.stats)
+        if recurrence:
+            cache = Recurrence(
+                kwargs.get("window", 128), patch=self.net.cfg.patch, strength=recurrence
+            )
+            z = cache.apply(c[0], z[0])[None]
         pred = solve(
             self.net,
-            standardize(c, self.stats),
+            c,
             torch.ones_like(c[..., 0], dtype=torch.bool),
             z,
             **kwargs,
@@ -244,12 +251,15 @@ class Sampler:
         steps=8,
         noise=None,
         mode="cached",
+        recurrence=0.0,
     ):
         """Yield irrevocable rotation blocks from an iterator of [n,63] arrays.
 
         Memory is bounded by the window plus the caller's current chunk. The
         symmetric velocity operator needs one additional look-ahead frame.
         Supply [T,438] noise to compare with the batched buffered solver.
+        With recurrence enabled, supply the independent draws before coupling.
+        Values in (0,1] correlate only remote, similar control phrases.
         """
         from .program import WIDTH, condition
 
@@ -257,6 +267,11 @@ class Sampler:
             raise ValueError("Invalid streaming schedule")
         device = self.stats["cm"].device
         generator = torch.Generator(device=device).manual_seed(seed)
+        memory = (
+            Recurrence(window, patch=self.net.cfg.patch, strength=recurrence)
+            if recurrence
+            else None
+        )
         blocks = iter(chunks)
         delay = overlap // 2
         buf = np.empty((window + 2, WIDTH), np.float32)
@@ -290,17 +305,20 @@ class Sampler:
                 c = torch.as_tensor(obs, device=device).unsqueeze(0)
                 c, basis = moving(c, self.net.cfg.moving_frames)
                 c = standardize(c, self.stats)
+                start = overlap if index else 0
+                fresh = length - start
                 if noise is not None:
                     z = torch.as_tensor(
-                        noise[index : index + length], device=device
+                        noise[index + start : index + length], device=device
                     ).float()[None]
-                    if z.shape != (1, length, STATE):
+                    if z.shape != (1, fresh, STATE):
                         raise ValueError("Expected a noise value for each frame")
                 else:
-                    fresh = length - (overlap if index else 0)
                     z = torch.randn(1, fresh, STATE, device=device, generator=generator)
-                    if prior is not None:
-                        z = torch.cat([prior, z], 1)
+                if memory is not None:
+                    z = memory.apply(c[0, start:], z[0])[None]
+                if prior is not None:
+                    z = torch.cat([prior, z], 1)
                 valid = torch.ones_like(c[..., 0], dtype=torch.bool)
                 if mode == "cached":
                     out, cache = continuation(

@@ -262,3 +262,31 @@ The original peak is permitted when higher. This bounds the change in the
 authored curves before the contact solve. It does not bound all local
 joint velocities of the generated pose. The refiner receives only the
 resulting tracks.
+
+## Replaying a phrase over a long timeline
+
+For an online performance, pass `recurrence=0.95` to `Sampler.stream` or
+`Sampler.generate` with `mode="cached"`. The same option is available as
+`--recurrence` on the refine and long_eval commands. The default is zero.
+Use it when repeatedly rendering a control phrase should reproduce the
+same choices on underdetermined joints. Leave it off to sample new choices
+on each visit. Short inputs up to one window are unaffected.
+
+A bounded memory compares standardized controls at the current frame and
+two causal lags of 4 and 12 frames. A similar phrase can borrow a Gaussian
+draw from an earlier occurrence at the same patch phase. A closer occurrence
+inside the active window can veto a poor phase match. The comparison reads
+only the skeleton controls. It stores no poses, text features or style codes.
+The mixture uses a similarity-dependent correlation capped by the specified
+strength. Each slot has a cooldown of one full window. With independent
+Gaussian inputs this preserves the input noise law inside each individual
+window. Samples in disjoint windows may be correlated, and the generated
+prefix can carry information from earlier windows.
+
+When supplying explicit noise, provide independent draws for new frames
+before this operation. Repeated overlap frames are taken from the cache.
+The cache holds at most eight windows of draws and control descriptors.
+The matching pass runs on the CPU and adds a transfer per chunk on CUDA.
+A phrase can be evicted, and a change in timing can weaken its match.
+This option gives neither a pose lock nor a fixed style for unrelated
+movements. Author critical changes in the tracks themselves.
