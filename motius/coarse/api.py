@@ -60,6 +60,10 @@ def load_program(path, *, repair=False, palms=None):
 
 def compile_program(data, *, palms=None):
     """Decode tracks or an already compiled program, preserving scene bindings."""
+    if "rows" in data:
+        from .keyframes import decode
+
+        data = decode(data)
     if "values" in data or data.get("format") == "tracks-v1":
         if palms:
             raise ValueError(
@@ -87,12 +91,17 @@ def invert(
     tolerance=0.026,
     detail=False,
     events=(),
+    as_rows=False,
+    position=0.018,
+    angle=4.0,
 ):
     """Invert one motion. Input units are metres and WXYZ quaternions or local matrices.
 
     The source can omit fingers or insert additional leaf sites, provided
     the 24 named body joints and their parent relationships are available.
-    Event indices refer to the 30 Hz output timeline.
+    Event indices refer to the 30 Hz output timeline. Set as_rows to return
+    keyframe JSON data using position and angle limits instead of a Program.
+    The bounds concern the resampled 30 Hz motion.
     """
     parents = np.asarray(parents)
     root = np.asarray(root, dtype=np.float32)
@@ -136,6 +145,12 @@ def invert(
             np.float32
         )
     raw = observed(to_global(local, PARENT), root, offsets[order])
+    if as_rows:
+        from .keyframes import encode_bounded
+
+        return encode_bounded(
+            raw, position=position, angle=angle, events=events, detail=detail
+        )
     return Program.fit(
         raw, stride=stride, tolerance=tolerance, detail=detail, events=events
     )

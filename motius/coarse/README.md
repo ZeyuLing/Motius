@@ -52,6 +52,37 @@ python -m motius.coarse refine draft.json motion.npz --checkpoint refiner/ema.pt
 
 `edit.walk_edit` composes a lower-body program with a timed upper-body performance and supports an exact articulated layer copy. `edit.retime` maps internal event pairs and contact intervals. `edit.retarget` supports fixed world handles and explicitly movable props. Infeasible explicit locks raise on strict export. Use `--allow-residual` to inspect violations. Floor checks evaluate skeletal points. They provide no guarantee about a skinned mesh.
 
+## Whole-pose keyframes
+
+A writer can also set all the important body coordinates on one clock. Each row contains the elapsed frame count, a free name for the beat, the hip midpoint, six unwrapped angles, two wrists and two ankles in left-to-right order. The first count is zero. Subsequent counts are positive integers at 30 Hz. The label is for editing and never enters the model.
+
+```json
+{
+  "rows": [
+    [0, "ready", [0,88,0], [0,0,0,0,0,0], [26,1,15], [-26,1,15], [11,8,0], [-11,8,0]],
+    [8, "dip", [0,73,3], [0,20,3,9,1,0], [31,9,22], [-28,10,24], "=", "="],
+    [5, "reach", [0,86,6], [0,8,-5,5,0,0], [21,58,47], [-28,12,19], "=", "="]
+  ],
+  "palms": []
+}
+```
+
+The hip and ankles are in world centimetres. Wrists are centimetres relative to the hip in the yaw frame. The angles are hip yaw, chest pitch, relative chest twist, hip pitch, chest lean and hip lean in degrees. A repeated cell can be written as `"="`. An optional palm span such as `["L",1,2]` refers to two inclusive **row indices**. Use `compile --palm-support plant` or `compile --palm-support slide` to convert plausible supports. Optional top-level `objects`, `bindings`, `events`, `poles` and `detail` follow the standard track format with **absolute frames** and distances in **metres**. These tracks do not use row indices.
+
+```bash
+python -m motius.coarse invert take.npz measured.json --rows --position 0.018 --angle 4 --events 30 --detail
+python -m motius.coarse compile measured.json measured-program.json
+python -m motius.coarse refine measured-program.json rebuilt.npz --checkpoint ema.pt
+python -m motius.coarse.prepare local/ready.json local/bank local/bounded.json --bounded
+```
+
+For measured motions, the encoder inserts keys at the largest violations and checks decoded integer frames. The position limit bounds the hip midpoint and each wrist and ankle separately in world space. The angle limit covers each unwrapped torso channel. Both limits apply to the 30 Hz reference after resampling. In Python, `keyframes.encode_bounded` accepts per-frame arrays for either limit. This allows tighter intervals around known contacts. Event frames get explicit rows. The writer can use whole centimetres. The measured encoder defaults to millimetres and tenths of a degree, and reports an error if the selected grid cannot meet a requested bound.
+
+The limits cover core replay before any edits, retargeting, sampling or contact projection. Measure these stages independently. Optional measured bend and facing channels follow the same clock. They have no error guarantee. The two training views use 18 mm and 4 degrees, then 40 mm and 8 degrees. The paired bank stores shared keys numerically and retains the original extra-joint labels where available.
+
+For a caption writer, select `--notation keyframes` for both `native requests` and `native build`. Use `Recipe(writer, notation="keyframes")` with the same settings at inference. This format uses the actual hip midpoint, so the legacy handle offset stays at zero. Preserve source bindings separately when converting measured trajectories. A written draft and a measured performance sharing a caption have independent clocks.
+
+
 ## Learned interface
 
 | Quantity | Shape | Role |

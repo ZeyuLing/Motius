@@ -29,18 +29,25 @@ from .pack import atomic, digest, encode, file_hash, fingerprint
 from .program import CONDITION, Program, condition, observed, positions
 
 VIEWS = ((5, 0.026), (9, 0.064))
+BOUNDS = ((0.018, 4.0), (0.04, 8.0))
 STRIDE = CONDITION + 24 * 6
 VERSION = "paired-tracks-v1"
 
 
-def shape_program(q, root, b, body_index):
+def shape_program(q, root, b, body_index, *, bounded=False):
     """Compile both temporal resolutions. Fingers never enter the condition."""
     world = to_global(quat_matrix(q[:, body_index]))
     data = observed(world, root, b)
     reference = fk(world, b, root)[:, TIPS]
     views, path, keys, frames, metrics = [], [], [], [], []
-    for stride, tolerance in VIEWS:
-        program = Program.fit(data, stride=stride, tolerance=tolerance)
+    for i, (stride, tolerance) in enumerate(VIEWS):
+        if bounded:
+            from .keyframes import bounded_program
+
+            position, angle = BOUNDS[i]
+            program = bounded_program(data, position=position, angle=angle)
+        else:
+            program = Program.fit(data, stride=stride, tolerance=tolerance)
         values = program.execute()
         x = condition(values)
         target = six(tr(heading(values[:, 3]))[:, None] @ world).reshape(len(q), 144)
@@ -72,7 +79,7 @@ def signature(q, root):
     return digest(rep.tobytes() + displacement.tobytes())[:32]
 
 
-def convert_arrays(data):
+def convert_arrays(data, *, bounded=False):
     q, root, b = data["q"], data["root"], data["offsets"]
     names, parents, sizes = data["names"].tolist(), data["parents"], data["sizes"]
     body_index = indices(names, parents)
@@ -99,7 +106,7 @@ def convert_arrays(data):
             metrics = [[0, None, None] for _ in VIEWS]
         else:
             a, r, k, t, metrics = shape_program(
-                q[take], x, b[j, body_index], body_index
+                q[take], x, b[j, body_index], body_index, bounded=bounded
             )
         views.append(a)
         paths.append(np.column_stack((r.reshape(n, -1), x)))
@@ -141,7 +148,7 @@ def convert_arrays(data):
 
 
 def compile_shard(args):
-    root, entry, version = args
+    root, entry, version, bounded = args
     source = Path(entry["cache"])
     uid = fingerprint(version + entry["receipt"]["sha256"])
     output = root / uid[:2] / (uid + ".npz")
@@ -157,7 +164,7 @@ def compile_shard(args):
     if file_hash(source) != entry["receipt"]["sha256"]:
         raise OSError(f"Unexpected source cache {source}")
     with np.load(source, allow_pickle=False) as data:
-        arrays, clips = convert_arrays(data)
+        arrays, clips = convert_arrays(data, bounded=bounded)
     f = io.BytesIO()
     np.savez(f, **arrays)
     payload = f.getvalue()
@@ -215,7 +222,7 @@ def partition(shards):
     return counts
 
 
-def build(ready, bank, index, workers=8, rig_file=None):
+def build(ready, bank, index, workers=8, rig_file=None, bounded=False):
     started = time.monotonic()
     data = json.loads(ready.read_text())
     bank = bank.resolve()
@@ -238,17 +245,27 @@ def build(ready, bank, index, workers=8, rig_file=None):
             )
         with np.load(rig_row["cache"]) as z:
             rig = Rig(z["names"].tolist(), z["parents"], z["offsets"][0])
+    views = (
+        [{"position": position, "angle": angle} for position, angle in BOUNDS]
+        if bounded
+        else VIEWS
+    )
     version = fingerprint(
         VERSION
-        + str(VIEWS)
+        + str(views)
         + "".join(
             file_hash(Path(__file__).with_name(f))
-            for f in ("prepare.py", "program.py", "kinematics.py")
+            for f in (
+                "prepare.py",
+                "program.py",
+                "kinematics.py",
+                *(["keyframes.py"] if bounded else []),
+            )
         )
     )
     shards = []
     with futures.ProcessPoolExecutor(max_workers=workers) as pool:
-        tasks = ((bank, r, version) for r in inputs)
+        tasks = ((bank, r, version, bounded) for r in inputs)
         for i, info in enumerate(pool.map(compile_shard, tasks)):
             row = inputs[i]
             shards.append(
@@ -275,7 +292,7 @@ def build(ready, bank, index, workers=8, rig_file=None):
             {
                 "version": version,
                 "ready_sha256": file_hash(ready),
-                "views": VIEWS,
+                "views": views,
                 "rig": rig.as_dict(),
                 "shards": shards,
                 "summary": counts,
@@ -314,4 +331,9 @@ if __name__ == "__main__":
     parser.add_argument("index", type=Path)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--rig-file", type=Path)
+    parser.add_argument(
+        "--bounded",
+        action="store_true",
+        help="Select knots using decoded world-space errors",
+    )
     build(**vars(parser.parse_args()))

@@ -30,10 +30,20 @@ Choose a natural duration yourself, N from 24 to 270 frames inclusive.
 Caption: """
 
 
-def request(caption):
+def template(notation):
+    if notation == "tracks":
+        return TEMPLATE
+    if notation == "keyframes":
+        from .keyframes import TEMPLATE as keyframes_template
+
+        return keyframes_template
+    raise ValueError("Unknown program notation")
+
+
+def request(caption, notation="tracks"):
     if not isinstance(caption, str) or not caption.strip():
         raise ValueError("Expected a nonempty caption")
-    return TEMPLATE + caption
+    return template(notation) + caption
 
 
 def digest(text):
@@ -54,8 +64,10 @@ class Recipe:
     palms: str | None = None
     repair: bool = False
     clock: CaptionClock | None = None
+    notation: str = "tracks"
 
     def __post_init__(self):
+        template(self.notation)
         if not self.writer.strip() or self.palms not in (None, "plant", "slide"):
             raise ValueError("Invalid writer or support policy")
 
@@ -63,7 +75,11 @@ class Recipe:
     def options(self):
         # The request uses a virtual pelvis handle. A change of origin must
         # preserve the world positions of the two relative wrist tracks.
-        return {"authored": True, "hip_drop": 0.08466, "literal": True}
+        return {
+            "authored": True,
+            "hip_drop": 0.08466 if self.notation == "tracks" else 0.0,
+            "literal": True,
+        }
 
     def identity(self, rig):
         return dict(
@@ -72,13 +88,18 @@ class Recipe:
             writer=self.writer,
             palms=self.palms,
             repair=self.repair,
-            template=digest(TEMPLATE),
+            template=digest(template(self.notation)),
+            **({"notation": self.notation} if self.notation != "tracks" else {}),
             rig=digest(encode(rig.as_dict())),
             **self.options,
         )
 
     def compile(self, response, *, caption=None):
         data, repair_at = parse_json(response, repair=self.repair)
+        if self.notation == "keyframes":
+            from .keyframes import decode
+
+            data = decode(data)
         if (
             not isinstance(data, dict)
             or not {"frames", "arms", "feet", "root", "body"} <= data.keys()
@@ -111,7 +132,7 @@ class Recipe:
         }
         if disallowed:
             raise ValueError("Compiler options belong to the recipe")
-        text = request(caption)
+        text = request(caption, self.notation)
         response = write(text)
         program, offset = self.compile(response, caption=caption)
         animation = refine(sampler, program, **self.options, **kwargs)
@@ -138,7 +159,7 @@ def lines(path):
                 yield row
 
 
-def jobs(rows, writer, split):
+def jobs(rows, writer, split, notation="tracks"):
     seen = set()
     for row in rows:
         key = row["key"]
@@ -147,7 +168,7 @@ def jobs(rows, writer, split):
         if row["split"] != split or not row.get("asset"):
             raise ValueError("Wrong source split or missing asset")
         seen.add(key)
-        text = request(row["caption"])
+        text = request(row["caption"], notation)
         yield {
             "key": key,
             "asset": row["asset"],
@@ -199,10 +220,13 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                     raise ValueError(f"Wrong split or source asset for {key}")
                 if row["writer"] != recipe.writer:
                     raise ValueError(f"Different writer for {key}")
-                if "prompt" in row and row["prompt"] != request(row["caption"]):
+                if "prompt" in row and row["prompt"] != request(
+                    row["caption"], recipe.notation
+                ):
                     raise ValueError(f"Unmatched prompt for {key}")
                 if (
-                    digest(request(row["caption"])) != row["request_sha"]
+                    digest(request(row["caption"], recipe.notation))
+                    != row["request_sha"]
                     or digest(row["response"]) != row["response_sha"]
                 ):
                     raise ValueError(f"Request or response changed for {key}")
@@ -265,6 +289,7 @@ def main():
         p.add_argument("input", type=Path)
         p.add_argument("output", type=Path)
         p.add_argument("--writer", required=True)
+        p.add_argument("--notation", choices=("tracks", "keyframes"), default="tracks")
         p.add_argument("--split", default="train", choices=("train", "valid", "test"))
         return p
 
@@ -282,7 +307,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=a.output.parent) as root:
             tmp = Path(root) / "requests"
             with tmp.open("x", encoding="utf-8") as f:
-                for r in jobs(lines(a.input), a.writer, a.split):
+                for r in jobs(lines(a.input), a.writer, a.split, a.notation):
                     f.write(encode(r) + "\n")
             tmp.rename(a.output)
         return
@@ -296,7 +321,7 @@ def main():
             for c in s["clips"]
             if c["split"] == a.split and not c["skip"]
         }
-    recipe = Recipe(a.writer, a.palm_support, a.repair_array)
+    recipe = Recipe(a.writer, a.palm_support, a.repair_array, notation=a.notation)
     result = build(lines(a.input), a.output, rig, recipe, split=a.split, allow=allow)
     print(encode(result))
 

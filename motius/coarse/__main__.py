@@ -32,6 +32,21 @@ def cli():
     a.add_argument("source", type=Path)
     a.add_argument("output", type=Path)
     a.add_argument("--detail", action="store_true")
+    a.add_argument(
+        "--rows",
+        action="store_true",
+        help="Write whole poses with bounded per-frame replay error",
+    )
+    a.add_argument(
+        "--position",
+        type=float,
+        help="World distance bound in metres with --rows (default .018)",
+    )
+    a.add_argument(
+        "--angle",
+        type=float,
+        help="Per-channel angular bound in degrees with --rows (default 4)",
+    )
     a.add_argument("--stride", type=int, default=5)
     a.add_argument("--tolerance", type=float, default=0.026)
     a.add_argument("--events", nargs="*", type=int, default=[])
@@ -131,6 +146,24 @@ def cli():
     a.add_argument("--bvh", type=Path, help="Also export a BVH")
     opt = parser.parse_args()
     if opt.action == "invert":
+        if opt.rows:
+            data = read_motion(
+                opt.source,
+                as_rows=True,
+                detail=opt.detail,
+                events=opt.events,
+                position=0.018 if opt.position is None else opt.position,
+                angle=4.0 if opt.angle is None else opt.angle,
+            )
+            opt.output.parent.mkdir(exist_ok=True, parents=True)
+            opt.output.write_text(
+                json.dumps(data, allow_nan=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            print(f"poses={len(data['rows'])}")
+            return
+        if opt.position is not None or opt.angle is not None:
+            parser.error("--position and --angle require --rows")
         p = read_motion(
             opt.source,
             stride=opt.stride,
