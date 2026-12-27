@@ -458,6 +458,10 @@ def project(
                 if wrap_mask.any():
                     reserve = 0.008 * fade(wrap_mask)
             _clavicle(g, x, b, j, target, reserve)
+            if floor:
+                from .fold import unfold
+
+                unfold(g, x, b, BASES[j], target)
         guide = root + vec(auth, guides[:, j]) - x[:, BASES[j]]
         use = 0.20 * (norm(guides[:, j]) > 0)[:, None]
         if (
