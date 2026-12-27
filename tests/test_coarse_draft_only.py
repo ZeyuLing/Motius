@@ -167,3 +167,15 @@ def test_replay_resume_and_new_configuration_guard(setup_training):
         run("overlap", *flags, "--stream-overlap", "3")
     solo = run("draft", "--draft-only", "--roll-steps", "2")
     assert solo["step"] == 4
+
+
+def test_async_mixed_restart_matches_serial(setup_training):
+    run, _, _ = setup_training
+    ref = run("serial")
+    train2 = run("overlap", "--async-save", "--stop-at", "2")
+    assert train2["step"] == 2
+    v = run("overlap", "--async-save", resume=True)
+    u = run("once", "--async-save")
+    for field in ("model", "ema", "optimizer", "teacher", "rng", "stats"):
+        for snapshot in (v, u):
+            torch.testing.assert_close(ref[field], snapshot[field], atol=0, rtol=0)

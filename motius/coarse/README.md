@@ -414,3 +414,86 @@ joints plus the mean over them, in metres. The 2 mm clearance margin
 has no effect on points above it. No frame is required to touch the
 floor. The final contact solve still checks independent constraints.
 Only enable the loss when a fixed flat ground is meaningful.
+## Match local tempo to a caption
+
+A `MotionClock` chooses total duration and the spacing of individual pose
+keys. Use it for a free performance. Run the same clock and support compiler
+when building the training archive and at inference. Disable it for user
+timestamps, music, video and existing motion. The single-actor recipe keeps
+explicit objects, events, fingers and bindings on their supplied timeline.
+A pose label or a focus key denotes relative timing. It moves with its pose.
+
+Fit the clock using two distinct sources of supervision.
+
+1. Collect `motion_stats(world, xyz)` for each training clip in the 24-joint
+   body order at 30 Hz. Use metres, world rotation matrices and positions.
+   Filter held-out assets and duplicate evaluation captions before fitting.
+   Each batch supplies text, frozen text embeddings and integer indices into
+   the stats matrix. Multiple captions can refer to the same clip.
+2. Run the reference sampler on training prompts. For each output, pair
+   its own executed controls with the statistics of its own sampled motion.
+   This fits a small regression from geometry to expected dynamics. No
+   alignment to the original clip is needed. Keep prompts from the same
+   asset together when validating this calibration.
+
+```python
+from pathlib import Path
+import numpy as np
+from motius.coarse.dynamics import fit_proxy
+from motius.coarse.timing import TimingPrior
+
+folder = Path("clock-v2")
+folder.mkdir()
+prior = TimingPrior.fit(targets, batches)
+prior.save(folder / "prior.npz")
+np.save(folder / "proxy.npy", fit_proxy(generated_pairs), allow_pickle=False)
+```
+
+At inference, the encoder and its preprocessing must match the fit. Use a
+stable identifier that also covers the numeric precision and training
+corpus. For a large offline job, the same callable can read frozen vectors
+from an immutable caption cache. The clock records the coefficient and
+proxy digests in the recipe.
+
+```python
+from motius.coarse.language import Encoder
+from motius.coarse.native import Recipe
+
+encoder = Encoder(encoder_path, device="cpu")
+clock = TimingPrior.load(folder / "prior.npz").clock(
+    encoder_id, encoder.embed, np.load(folder / "proxy.npy", allow_pickle=False)
+)
+recipe = Recipe(writer_id, palms="plant", repair=True, clock=clock, notation="keyframes")
+animation, response = recipe.run(caption, write, sampler, steps=8, seed=460)
+```
+
+Generate requests using `--notation keyframes`. Build the replay bank with
+the same author settings and encoder.
+
+```bash
+python -m motius.coarse.native build replies.jsonl train-clock \
+  --writer "$WRITER_ID" --notation keyframes --repair-array --palm-support plant \
+  --rig rig.json --index local/index.json --free-clock clock-v2 \
+  --text-encoder "$ENCODER_PATH" --text-device cpu --encoder-id "$ENCODER_ID"
+```
+
+The search evaluates rendered curves, includes the original timeline and
+tries small integer changes around the proposed time of each key. A dynamic
+program trades changes in speed against accelerations, subject to the order
+of all keys and the required length of supports. If a rendered interval
+exceeds the rate budget, the compiler tries to expand it. For infeasible
+proposals the result can still violate the budget. Audit peak rates with
+`tempo.rates` and check the final FK residuals. The clock has no access to
+the paired performance during inference. It estimates typical dynamics,
+so different plausible takes can still have different durations.
+
+## Overlap checkpoint writes with training
+
+Pass `--async-save` to `motius.coarse.train` on hosts with sufficient free
+RAM for a full resume snapshot. Rank zero makes a frozen CPU copy of the
+parameters, EMA, optimizer, optional teacher and RNG states. A single worker
+publishes it while later steps run. The next checkpoint and training exit
+wait for completion and propagate write errors. Each file is published
+atomically. A read-only archived step can share an inode with the latest
+EMA until the next atomic replacement. Resume from the self-contained
+`resume.pt`. Always write derived weights to a separate filename.

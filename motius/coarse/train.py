@@ -14,7 +14,8 @@ from torch import distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from .bank import FrameBank, validate
-from .engine import optimize, save_file
+from .checkpoint import Checkpoints
+from .engine import optimize
 from .flow import Config, MotionFlow, standardize
 from .kinematics import TIPS, Rig
 from .objective import Positions, losses, masked, training_inputs
@@ -357,20 +358,17 @@ def train(opts):
             "params": count,
             "code": os.environ.get("CODE_SHA", "local"),
         }
-        save_file(
-            out / "resume.pt",
-            dict(
-                **info,
-                model=net.state_dict(),
-                optimizer=opt.state_dict(),
-                teacher=teacher.state_dict() if teacher is not None else None,
-                rng=cpu_rng,
-                cuda_rng=cuda_rng,
-            ),
+        checkpoints.submit(
+            info,
+            {
+                "model": net.state_dict(),
+                "optimizer": opt.state_dict(),
+                "teacher": teacher.state_dict() if teacher is not None else None,
+                "rng": cpu_rng,
+                "cuda_rng": cuda_rng,
+            },
+            archive=final or step in opts.archive,
         )
-        if final or step in opts.archive:
-            save_file(out / f"step-{step:06d}.pt", info)
-        save_file(out / "ema.pt", info)
 
     def evaluate():
         return report(ema, val, stats, fk, opts.frames)
@@ -385,20 +383,21 @@ def train(opts):
             names += ("angular",)
         if opts.ground:
             names += ("ground",)
-    optimize(
-        opts,
-        net,
-        ema,
-        opt,
-        start,
-        step_loss,
-        evaluate,
-        write_checkpoint,
-        out,
-        names,
-        world,
-        primary,
-    )
+    with Checkpoints(out, primary and opts.async_save) as checkpoints:
+        optimize(
+            opts,
+            net,
+            ema,
+            opt,
+            start,
+            step_loss,
+            evaluate,
+            write_checkpoint,
+            out,
+            names,
+            world,
+            primary,
+        )
     if world > 1:
         dist.destroy_process_group()
 
@@ -449,6 +448,11 @@ def cli():
     parser.add_argument("--gravity-dropout", type=float, default=0.0)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--one-view", action="store_true")
+    parser.add_argument(
+        "--async-save",
+        action="store_true",
+        help="Stage one frozen host copy and overlap disk writes with training",
+    )
     parser.add_argument(
         "--roll-steps",
         type=int,

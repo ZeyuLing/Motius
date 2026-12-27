@@ -156,7 +156,23 @@ def prior(frames, neighbors, strength=0.6, cap=1.75):
 
 
 def map_clock(program, t, frames, gaps):
-    new = integer_clock(t, frames, gaps)
+    return apply_clock(program, t, integer_clock(t, frames, gaps))
+
+
+def apply_clock(program, t, new):
+    """Move every channel and event to the new, common integer clock."""
+    t, new = np.asarray(t), np.asarray(new)
+    if (
+        not np.array_equal(t, instants(program))
+        or t.shape != new.shape
+        or not len(t)
+        or not np.issubdtype(new.dtype, np.integer)
+        or new[0] != 0
+        or np.any(new[1:] <= new[:-1])
+        or program.bindings
+    ):
+        raise ValueError("Expected matching unbound clocks")
+    frames = int(new[-1]) + 1
     mapping = {int(a): int(b) for a, b in zip(t, new, strict=True)}
     tracks = {
         k: [[mapping[row[0]], *row[1:]] for row in path]

@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from .api import compile_program, execution, parse_json, refine
+from .dynamics import MotionClock
 from .kinematics import Rig
 from .pack import file_hash
 from .plane import floor_targets
@@ -64,7 +65,7 @@ class Recipe:
     writer: str
     palms: str | None = None
     repair: bool = False
-    clock: CaptionClock | None = None
+    clock: CaptionClock | MotionClock | None = None
     notation: str = "tracks"
 
     def __post_init__(self):
@@ -95,7 +96,7 @@ class Recipe:
             **self.options,
         )
 
-    def compile(self, response, *, caption=None):
+    def compile(self, response, *, caption=None, rig=None):
         data, repair_at = parse_json(response, repair=self.repair)
         if self.notation == "keyframes":
             from .keyframes import decode
@@ -110,6 +111,15 @@ class Recipe:
             )
         if data.get("scene") is not None:
             raise ValueError("This single-actor writer has no scene track")
+        if isinstance(self.clock, MotionClock):
+            p = compile_program(data, palms=self.palms)
+            if any(data.get(k) for k in ("objects", "events", "bindings", "fingers")):
+                return p, repair_at
+
+            def world(prog):
+                return execution(prog, rig, **self.options, level=False)[0]
+
+            return self.clock.schedule(p, caption, world), repair_at
         if self.clock is not None:
             from .adapt import prepare_draft
 
@@ -142,7 +152,7 @@ class Recipe:
             raise ValueError("Compiler options belong to the recipe")
         text = request(caption, self.notation)
         response = write(text)
-        program, offset = self.compile(response, caption=caption)
+        program, offset = self.compile(response, caption=caption, rig=sampler.rig)
         animation = refine(sampler, program, **self.options, **kwargs)
         return animation, {
             "writer": self.writer,
@@ -240,7 +250,7 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                     or digest(row["response"]) != row["response_sha"]
                 ):
                     raise ValueError(f"Request or response changed for {key}")
-                p, at = recipe.compile(row["response"], caption=row["caption"])
+                p, at = recipe.compile(row["response"], caption=row["caption"], rig=rig)
                 if p.frames < 3:
                     raise ValueError(f"Insufficient duration for {key}")
                 curves, staged, inverse = execution(p, rig, **recipe.options)
@@ -312,6 +322,18 @@ def main():
     p.add_argument("--index", type=Path)
     p.add_argument("--repair-array", action="store_true")
     p.add_argument("--palm-support", choices=("plant", "slide"))
+    p.add_argument(
+        "--free-clock",
+        type=Path,
+        help="Use prior.npz and proxy.npy only for untimed input",
+    )
+    p.add_argument(
+        "--text-encoder",
+        type=Path,
+        help="Local frozen embedding model for --free-clock",
+    )
+    p.add_argument("--encoder-id", help="Identity of the encoder and preprocessing")
+    p.add_argument("--text-device", default="cpu", choices=("cpu", "cuda"))
     a = parser.parse_args()
     if a.action == "requests":
         a.output.parent.mkdir(parents=True, exist_ok=True)
@@ -334,7 +356,23 @@ def main():
             for c in s["clips"]
             if c["split"] == a.split and not c["skip"]
         }
-    recipe = Recipe(a.writer, a.palm_support, a.repair_array, notation=a.notation)
+    clock = None
+    config = (a.free_clock, a.text_encoder, a.encoder_id)
+    if any(x is not None for x in config):
+        if not all(config):
+            parser.error(
+                "Supply --free-clock, --text-encoder and --encoder-id together"
+            )
+        from .language import Encoder
+        from .timing import TimingPrior
+
+        prior = TimingPrior.load(a.free_clock / "prior.npz")
+        proxy = np.load(a.free_clock / "proxy.npy", allow_pickle=False)
+        encoder = Encoder(a.text_encoder, a.text_device)
+        clock = prior.clock(a.encoder_id, encoder.embed, proxy)
+    recipe = Recipe(
+        a.writer, a.palm_support, a.repair_array, clock=clock, notation=a.notation
+    )
     result = build(lines(a.input), a.output, rig, recipe, split=a.split, allow=allow)
     print(encode(result))
 
