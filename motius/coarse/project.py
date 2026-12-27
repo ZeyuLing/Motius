@@ -638,6 +638,9 @@ def project(
         from .recover import rescue
 
         rescue(output, rig)
+        from .hinge import settle_twist
+
+        settle_twist(output.local, local, rig)
     return output.check() if strict else output
 
 
