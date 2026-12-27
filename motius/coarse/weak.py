@@ -18,19 +18,21 @@ from .api import execution
 from .flow import BODY_DIM, STATE, standardize
 from .objective import masked, project6
 from .pack import file_hash
+from .plane import floor_targets
 from .program import CONDITION, Program, condition
 from .space import change_state, moving
 
 
 def collect(programs, destination, hip_drop=0.0, *, rig=None, literal=False):
-    tracks, keys, sizes = [], [], []
+    tracks, keys, sizes, planes = [], [], [], []
     for key, prog in programs:
         if prog.frames < 3:
             raise ValueError("Need three frames to train on dynamics")
-        _, c, _ = execution(
+        curves, c, inverse = execution(
             prog, rig, authored=True, hip_drop=hip_drop, literal=literal
         )
         tracks.append(condition(c))
+        planes.append(floor_targets(curves, c, inverse))
         keys.append(key)
         sizes.append(prog.frames)
     if not keys or len(set(keys)) != len(keys):
@@ -39,7 +41,13 @@ def collect(programs, destination, hip_drop=0.0, *, rig=None, literal=False):
     destination.parent.mkdir(exist_ok=True, parents=True)
     temp = destination.with_suffix(".tmp")
     with temp.open("wb") as f:
-        np.savez(f, keys=keys, sizes=sizes, observations=np.concatenate(tracks))
+        np.savez(
+            f,
+            keys=keys,
+            sizes=sizes,
+            observations=np.concatenate(tracks),
+            ground=np.concatenate(planes),
+        )
     temp.replace(destination)
     print(destination, len(keys), sum(sizes), file_hash(destination), flush=True)
 
@@ -54,6 +62,16 @@ class DraftBank:
             if "split" in z and z["split"].item() != "train":
                 raise ValueError("Draft supervision must come from the train split")
             sizes, x, keys = z["sizes"], z["observations"], z["keys"]
+            targets = z.get("ground", None)
+        self.ground = None
+        if targets is not None:
+            if (
+                targets.shape != (len(x), 4)
+                or not np.isfinite(targets).all()
+                or not np.allclose(np.linalg.norm(targets[:, 1:], axis=1), 1, atol=1e-5)
+            ):
+                raise ValueError("Invalid ground target")
+            self.ground = torch.as_tensor(targets, dtype=torch.float32, device=device)
         if (
             x.shape != (sizes.sum(), CONDITION)
             or not np.isfinite(x).all()
@@ -69,13 +87,13 @@ class DraftBank:
         self.bends = torch.tensor([14, 10, 21, 17], device=device)
         self.axes = torch.tensor([7, 15, 11, 22, 18], device=device)
 
-    def batch(self, batch, frames):
+    def batch(self, batch, frames, *, ground=False):
         """Balance two populations without changing the total number of drafts."""
         n = batch - self.primary_count(batch)
         if n == 0:
-            return self._sample(batch, frames)
-        x, mask = self._sample(batch - n, frames)
-        y, active = self.other._sample(n, frames)
+            return self._sample(batch, frames, ground=ground)
+        x, mask = self._sample(batch - n, frames, ground=ground)
+        y, active = self.other._sample(n, frames, ground=ground)
         return torch.cat((x, y)), torch.cat((mask, active))
 
     def primary_count(self, batch):
@@ -86,12 +104,12 @@ class DraftBank:
             raise ValueError("Each author must have at least one draw in a batch")
         return batch - n
 
-    def _sample(self, batch, frames):
+    def _sample(self, batch, frames, *, ground=False):
         device = self.x.device
         row = torch.randint(len(self.sizes), (batch,), device=device)
-        return self.at(row, frames)[:2]
+        return self.at(row, frames, ground=ground)[:2]
 
-    def at(self, row, frames):
+    def at(self, row, frames, *, ground=False):
         batch, device = len(row), row.device
         sizes = self.sizes[row, None]
         start = (
@@ -99,11 +117,13 @@ class DraftBank:
         ).long()
         times = start + torch.arange(frames, device=device)
         valid = times < sizes
-        return (
-            self.x[self.start[row, None] + torch.minimum(times, sizes - 1)],
-            valid,
-            times,
-        )
+        idx = self.start[row, None] + torch.minimum(times, sizes - 1)
+        x = self.x[idx]
+        if ground:
+            if self.ground is None:
+                raise ValueError("Rebuild the draft bank with ground targets")
+            x = torch.cat((x, self.ground[idx]), dim=-1)
+        return x, valid, times
 
 
 def l2(x, eps=0.001):
@@ -123,12 +143,15 @@ def consistency(
     envelope=None,
     angular=0.0,
     roll_steps=0,
+    ground=0.0,
 ):
     """One noisy observation update. The reference supplies no wrist or ankle labels."""
     if alignment is None:
-        c, valid = drafts.batch(batch, frames)
+        c, valid = drafts.batch(batch, frames, ground=bool(ground))
     else:
-        c, valid, source = alignment.sample(batch, frames)
+        c, valid, source = alignment.sample(batch, frames, ground=bool(ground))
+    if ground:
+        c, plane = c.split((CONDITION, 4), dim=-1)
     device = c.device
     with torch.no_grad():
         x, basis = moving(c, teacher.cfg.moving_frames)
@@ -185,6 +208,12 @@ def consistency(
         cost = envelope.cost(world, c, valid)
         total = total + angular * cost
         details.append(cost)
+    if ground:
+        from .plane import penetration
+
+        loss = penetration(positions, plane, valid)
+        total = total + ground * loss
+        details.append(loss)
     return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 
 

@@ -19,6 +19,7 @@ import numpy as np
 from .api import compile_program, execution, parse_json, refine
 from .kinematics import Rig
 from .pack import file_hash
+from .plane import floor_targets
 from .program import CONDITION, condition
 from .tempo import CaptionClock
 
@@ -210,9 +211,11 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
         stage = Path(root) / "stage"
         stage.mkdir()
         path = Path(root) / "observations"
+        target = Path(root) / "ground"
         archive = stage / "programs.jsonl.gz"
         with (
             path.open("wb") as frames,
+            target.open("wb") as planes,
             gzip.open(archive, "wt", encoding="utf-8", compresslevel=3) as output,
         ):
             for row in records:
@@ -240,7 +243,8 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                 p, at = recipe.compile(row["response"], caption=row["caption"])
                 if p.frames < 3:
                     raise ValueError(f"Insufficient duration for {key}")
-                _, staged, _ = execution(p, rig, **recipe.options)
+                curves, staged, inverse = execution(p, rig, **recipe.options)
+                floor_targets(curves, staged, inverse).tofile(planes)
                 x = condition(staged)
                 x.tofile(frames)
                 record = {
@@ -262,17 +266,19 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
         values = np.memmap(
             path, mode="r", dtype=np.float32, shape=(sum(sizes), CONDITION)
         )
+        ground = np.memmap(target, mode="r", dtype=np.float32, shape=(sum(sizes), 4))
         bank = stage / (split + ".npz")
         np.savez(
             bank,
             keys=keys,
             observations=values,
+            ground=ground,
             sizes=sizes,
             knots=knots,
             split=split,
             recipe=encode(signature),
         )
-        del values
+        del values, ground
         info = {
             "recipe": signature,
             "split": split,

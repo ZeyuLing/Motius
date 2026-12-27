@@ -88,16 +88,16 @@ class Phases:
         y = self.bank.x[first + 1, 0].float()
         return torch.lerp(x, y, (pos - j)[..., None])
 
-    def sample(self, batch, frames):
+    def sample(self, batch, frames, *, ground=False):
         drafts = self.drafts
         count = drafts.primary_count(batch)
         row = self.rows[
             torch.randint(len(self.rows), (count,), device=self.rows.device)
         ]
-        c, mask, times = drafts.at(row, frames)
+        c, mask, times = drafts.at(row, frames, ground=ground)
         truth = self.aligned(row, times)
         if count != batch:
-            x, keep = drafts.other.batch(batch - count, frames)
+            x, keep = drafts.other.batch(batch - count, frames, ground=ground)
             c, mask = torch.cat((c, x)), torch.cat((mask, keep))
         return c, mask, truth
 

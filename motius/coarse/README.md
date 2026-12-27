@@ -392,3 +392,19 @@ rollover. It does not simulate full sequences during training or distill a
 causal network. Use a pretrained flow and keep the rollout configuration
 fixed across an interrupted run. Training with the native draft bank alone
 allows the first option `--roll-steps` but has no paired history loss.
+
+## Floor loss for generated programs
+
+For drafts authored against a level floor at world y = 0, set a positive
+`--ground` weight to penalize points below that plane during adaptation.
+Regenerate all draft banks with `native build` or `weak` before enabling
+this loss. The observations stay at 83 channels. The bank also records
+the original hip height and world up in the sampling coordinates. These
+four values are used only to evaluate the loss. This matters in rolls,
+where a temporary coordinate change can also raise the sampling root.
+
+Each frame contributes the largest smoothed penetration of its 24 body
+joints plus the mean over them, in metres. The 2 mm clearance margin
+has no effect on points above it. No frame is required to touch the
+floor. The final contact solve still checks independent constraints.
+Only enable the loss when a fixed flat ground is meaningful.

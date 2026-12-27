@@ -123,6 +123,16 @@ def train(opts):
         if opts.drafts
         else None
     )
+    if opts.ground < 0 or not np.isfinite(opts.ground):
+        raise ValueError("Invalid ground loss weight")
+    if opts.ground and (
+        drafts is None
+        or drafts.ground is None
+        or (drafts.other is not None and drafts.other.ground is None)
+    ):
+        raise ValueError(
+            "The ground objective requires ground targets in every draft bank"
+        )
     inputs_sha = {
         k: file_hash(p)
         for k, p in (
@@ -133,6 +143,8 @@ def train(opts):
         )
         if p
     }
+    if opts.ground:
+        inputs_sha["ground"] = opts.ground
     if opts.draft_only:
         # The reference supplies the rig and input statistics. No pair
         # contributes a gradient, even if the angular envelope is calibrated.
@@ -310,6 +322,7 @@ def train(opts):
                 envelope,
                 opts.angular,
                 opts.roll_steps,
+                opts.ground,
             )
             if opts.draft_only:
                 loss = opts.weak * weak
@@ -370,6 +383,8 @@ def train(opts):
             names += ("transfer", "coverage")
         if envelope is not None:
             names += ("angular",)
+        if opts.ground:
+            names += ("ground",)
     optimize(
         opts,
         net,
@@ -475,6 +490,12 @@ def cli():
         help="Weight of the training-only empirical joint motion envelope",
     )
     parser.add_argument("--angular-quantile", type=float, default=0.99)
+    parser.add_argument(
+        "--ground",
+        type=float,
+        default=0.0,
+        help="Weight of the world-ground loss for authored drafts",
+    )
     parser.add_argument("--weak", type=float, default=0.4)
     parser.add_argument("--archive", type=int, nargs="*", default=[])
     opts = parser.parse_args()
