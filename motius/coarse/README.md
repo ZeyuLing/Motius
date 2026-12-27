@@ -217,3 +217,48 @@ It cannot establish that different authors or prompt populations give the
 same distribution. Recheck the input population after changing the author,
 prompt, support policy or caption mix. The response digests detect accidental
 edits. Retain provider records to verify the actual writer identity.
+
+## Optional tempo for untimed captions
+
+Only enable a `CaptionClock` when total duration is left to the writer.
+User timing, audio, film, existing clips and scene clocks have their own
+timestamps. Use `retime` with explicit correspondences to edit those.
+The free clock leaves author JSON with objects, bindings, explicit
+`events` or fingers unchanged.
+
+A text index built from the training split can give a prior on log duration.
+The search must be the same at training and inference. For a paired study,
+exclude the source assets and duplicate captions before computing the
+prior. Freeze the resulting reference corpus and identify the index and
+search policy together. Supply up to 32 hits from distinct assets in
+descending similarity order.
+
+```python
+from motius.coarse.captions import Proposals
+from motius.coarse.native import Recipe
+from motius.coarse.tempo import CaptionClock
+
+index = Proposals("reference/captions")
+
+
+def neighbors(caption):
+    for score, item in next(index.search([caption], top=32)):
+        yield score, item["frames"]
+
+
+clock = CaptionClock("reference-split-v1/lexical-32", neighbors)
+recipe = Recipe("my-writer-v1", clock=clock)
+```
+
+Pass this recipe to both `native.build` and `recipe.run`. The prior proposes
+one total duration. A minimum interval is computed from the rendered root,
+body and four extremities. Integer isotonic regression moves the ordered
+union of all knots, including phase and support boundaries. Coincidences
+and every key value survive. The compiler rechecks interpolated peak speeds,
+tries longer durations if necessary and can retain the original clock.
+The default rate budgets are 4 m/s for the root, 12 rad/s for the norm
+of the six authored angular rates, 10 m/s for wrists and 9 m/s for ankles.
+The original peak is permitted when higher. This bounds the change in the
+authored curves before the contact solve. It does not bound all local
+joint velocities of the generated pose. The refiner receives only the
+resulting tracks.

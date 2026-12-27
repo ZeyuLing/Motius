@@ -20,6 +20,7 @@ from .api import compile_program, execution, parse_json, refine
 from .kinematics import Rig
 from .pack import file_hash
 from .program import CONDITION, condition
+from .tempo import CaptionClock
 
 TEMPLATE = """One inference only. No tools, files, internet, delegation or prose. Return exactly one compact valid JSON animation program, no fences, no comments. JSON decimals need leading zeros. Invent the motion from the caption alone. Produce a useful, attractive coarse full-body performance. Output includes all key poses and phase transitions, not a summary. Only these fields are supported.
 {"intent":"brief English interpretation","root":[[frame,x,y,z],...],"body":[[frame,yaw,pitch,twist],...],"feet":[leftTrack,rightTrack],"arms":[leftTrack,rightTrack],"scene":null,"frames":N,"focus":frame,"poses":[...],"phases":[[0,"label"],...],"relations":[["Lfoot",start,end],...]}
@@ -52,6 +53,7 @@ class Recipe:
     writer: str
     palms: str | None = None
     repair: bool = False
+    clock: CaptionClock | None = None
 
     def __post_init__(self):
         if not self.writer.strip() or self.palms not in (None, "plant", "slide"):
@@ -66,6 +68,7 @@ class Recipe:
     def identity(self, rig):
         return dict(
             version=1,
+            **({"clock": self.clock.identity()} if self.clock is not None else {}),
             writer=self.writer,
             palms=self.palms,
             repair=self.repair,
@@ -74,7 +77,7 @@ class Recipe:
             **self.options,
         )
 
-    def compile(self, response):
+    def compile(self, response, *, caption=None):
         data, repair_at = parse_json(response, repair=self.repair)
         if (
             not isinstance(data, dict)
@@ -85,6 +88,15 @@ class Recipe:
             )
         if data.get("scene") is not None:
             raise ValueError("This single-actor writer has no scene track")
+        if self.clock is not None:
+            from .adapt import prepare_draft
+
+            def render(p):
+                return prepare_draft(
+                    p, self.options["hip_drop"], literal=self.options["literal"]
+                )
+
+            data = self.clock.author(data, caption, render=render)
         program = compile_program(data, palms=self.palms)
         return program, repair_at
 
@@ -101,7 +113,7 @@ class Recipe:
             raise ValueError("Compiler options belong to the recipe")
         text = request(caption)
         response = write(text)
-        program, offset = self.compile(response)
+        program, offset = self.compile(response, caption=caption)
         animation = refine(sampler, program, **self.options, **kwargs)
         return animation, {
             "writer": self.writer,
@@ -194,7 +206,7 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                     or digest(row["response"]) != row["response_sha"]
                 ):
                     raise ValueError(f"Request or response changed for {key}")
-                p, at = recipe.compile(row["response"])
+                p, at = recipe.compile(row["response"], caption=row["caption"])
                 if p.frames < 3:
                     raise ValueError(f"Insufficient duration for {key}")
                 _, staged, _ = execution(p, rig, **recipe.options)
