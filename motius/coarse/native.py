@@ -83,7 +83,7 @@ class Recipe:
 
     def identity(self, rig):
         return dict(
-            version=1,
+            version=2 if self.clock is not None and self.palms else 1,
             **({"clock": self.clock.identity()} if self.clock is not None else {}),
             writer=self.writer,
             palms=self.palms,
@@ -117,7 +117,14 @@ class Recipe:
                     p, self.options["hip_drop"], literal=self.options["literal"]
                 )
 
-            data = self.clock.author(data, caption, render=render)
+            original = data
+            data = self.clock.author(original, caption, render=render)
+            if self.palms and data["frames"] != original["frames"]:
+                from .tempo import support_clock
+
+                base = compile_program(original, palms=self.palms)
+                revised = compile_program(data)
+                return support_clock(base, revised), repair_at
         program = compile_program(data, palms=self.palms)
         return program, repair_at
 

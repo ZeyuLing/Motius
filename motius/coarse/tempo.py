@@ -275,3 +275,66 @@ class CaptionClock:
                 [j, clock[a], clock[b]] for j, a, b in data["relations"]
             ]
         return result
+
+
+def support_clock(original, adjusted):
+    """Carry confirmed floor contacts through a time-only author edit.
+
+    Apply before executing either clock. Never detect a contact a second
+    time. The old palm position, side and orientation belong to the old
+    geometric path, even if different samples would change a median.
+    """
+    from .program import sample_track
+
+    if adjusted.bindings or any(
+        b.get("palm_support") not in {"plant", "slide"} for b in original.bindings
+    ):
+        raise ValueError("This clock only carries inferred palm supports")
+    if not original.bindings:
+        return adjusted
+    before, after = instants(original), instants(adjusted)
+    if len(before) != len(after) or original.tracks.keys() != adjusted.tracks.keys():
+        raise ValueError("Expected a time-only edit")
+    for name, keys in original.tracks.items():
+        a, b = np.asarray(keys), np.asarray(adjusted.tracks[name])
+        if not np.array_equal(a[:, 1:], b[:, 1:]) or not np.array_equal(
+            np.searchsorted(before, a[:, 0]), np.searchsorted(after, b[:, 0])
+        ):
+            raise ValueError("Expected matching track values and coincidences")
+    lookup = dict(zip(before.tolist(), range(len(before)), strict=True))
+    if [lookup[i] for i in original.events] != np.searchsorted(
+        after, adjusted.events
+    ).tolist():
+        raise ValueError("Expected matching event identities")
+
+    # Detection requires at least three samples. If the support bounds have
+    # no other instant between them, reserve a two-frame advance explicitly.
+    gaps = np.ones(len(before) - 1, dtype=int)
+    for b in original.bindings:
+        a, h = lookup[b["start"]], lookup[b["end"]]
+        if h <= a or b["end"] - b["start"] < 2:
+            raise ValueError("Expected a three-frame support")
+        if h == a + 1:
+            gaps[a] = 2
+    if np.any(np.diff(after) < gaps):
+        target = max(int(gaps.sum()) + 1, adjusted.frames)
+        adjusted = map_clock(adjusted, after, target, gaps)
+        after = instants(adjusted)
+    links = []
+    for b in original.bindings:
+        a, h = (int(after[lookup[b[k]]]) for k in ("start", "end"))
+        # bind_palms stores a constant orientation for both contact types.
+        if len(b["orientation"]) != 1:
+            raise ValueError("An oriented scene binding requires a scene edit")
+        updated = dict(b, start=a, end=h, orientation=[[a, *b["orientation"][0][1:]]])
+        if b["palm_support"] == "plant":
+            if len(b["track"]) != 1:
+                raise ValueError("Expected one stationary hand target")
+            updated["track"] = [[a, *b["track"][0][1:]]]
+        else:
+            frames = np.arange(a, h + 1)
+            elapsed = np.interp(frames, after, before)
+            path = sample_track(b["track"], elapsed)
+            updated["track"] = np.column_stack((frames, path)).tolist()
+        links.append(updated)
+    return replace(adjusted, bindings=links)

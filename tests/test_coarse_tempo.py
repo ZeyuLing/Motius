@@ -105,3 +105,72 @@ def test_clock_avoids_fast_tangents_and_bound_programs():
     assert prior(50, [(0.6, 800)] * 8, cap=1.4) == 70
     with pytest.raises(ValueError, match="descending"):
         prior(30, [(0.2, 50), (0.7, 40)])
+
+
+def _plant():
+    q = {
+        "frames": 49,
+        "root": [[0, 0, 0.62, 0], [48, 0, 0.62, 0]],
+        "body": [[0, 0, 60, 0], [48, 0, 60, 0]],
+        "arms": [
+            [
+                [0, 0.2, -0.1, 0.2],
+                [18, 0.2, -0.53, 0.27],
+                [20, 0.25, -0.55, 0.28],
+                [48, 0.18, -0.02, 0.1],
+            ],
+            [[0, -0.2, 0, 0.15]],
+        ],
+        "feet": [[[0, 0.1, 0.07, 0]], [[0, -0.1, 0.07, 0]]],
+        "relations": [["Lhand", 18, 20]],
+    }
+    return q
+
+
+@pytest.mark.parametrize("mode", ["plant", "slide"])
+def test_retime_preserves_palm_identity_and_marker(mode):
+    from motius.coarse.api import compile_program
+    from motius.coarse.tempo import support_clock
+
+    src = _plant()
+    clock = CaptionClock("fast", lambda c: [(1.0, 13)] * 8, 1.0, 5.0, (1e4,) * 4)
+    base = compile_program(src, palms=mode)
+    assert len(base.bindings) == 1
+    raw = clock.author(src, "drop")
+    early = compile_program(raw, palms=mode)
+    assert not early.bindings
+    rec = Recipe("sample", clock=clock, palms=mode)
+    result, _ = rec.compile(json.dumps(src), caption="drop")
+    assert result.frames == raw["frames"] < src["frames"]
+    (a,) = result.bindings
+    b = base.bindings[0]
+    assert a["end"] - a["start"] >= 2
+    assert [a["start"], a["end"]] == list(instants(result)[1:-1])
+    np.testing.assert_allclose(
+        np.array(a["track"])[[0, -1], 1:], np.array(b["track"])[[0, -1], 1:], atol=1e-7
+    )
+    assert a["orientation"][0][1:] == b["orientation"][0][1:]
+    assert a["marker"] == b["marker"]
+    assert a["palm_support"] == mode
+    assert src == _plant()
+    different = clock.author(src, "drop")
+    different["arms"][0][0][1] += 0.05
+    with pytest.raises(ValueError, match="matching track"):
+        support_clock(base, compile_program(different))
+    with pytest.raises(ValueError, match="only carries"):
+        support_clock(result, base)
+
+
+def test_retime_never_creates_support_or_touches_explicit_scene():
+    from motius.coarse.api import compile_program
+
+    q = _plant()
+    q["relations"][0][-1] = 19
+    slow = CaptionClock("slow", lambda c: [(0.99, 190)] * 8, 1.0, 5.0, (1e4,) * 4)
+    rec = Recipe("sample", clock=slow, palms="plant")
+    a, _ = rec.compile(json.dumps(q), caption="slow")
+    assert not a.bindings and a.frames > q["frames"]
+    q["bindings"] = [{"joint": "Lhand", "start": 18, "end": 29, "track": [[18, 0.1, 0.2, 0.3]]}]
+    b, _ = rec.compile(json.dumps(q), caption="slow")
+    before = compile_program(q, palms="plant")
+    assert b.to_dict() == before.to_dict() and b.frames == q["frames"]

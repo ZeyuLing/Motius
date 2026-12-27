@@ -327,6 +327,14 @@ authored curves before the contact solve. It does not bound all local
 joint velocities of the generated pose. The refiner receives only the
 resulting tracks.
 
+If the recipe also infers palm supports, it detects them once on the
+original clock. Each accepted plant retains its world target and orientation.
+A slide samples its original path at the inverse time map, including both
+endpoints. A support spans at least three frames, even if this requires a
+longer clip. This rule can adjust nearby intervals after the rate check.
+Review the final velocities for very short contacts. Rebuild older banks
+when using both options because their recipe fingerprint has changed.
+
 ## Replaying a phrase over a long timeline
 
 For an online performance, pass `recurrence=0.95` to `Sampler.stream` or
