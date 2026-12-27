@@ -206,7 +206,7 @@ def balance(
 
 def approach(local, root, rig, locked):
     """Ease the approach to a planted hand without moving any fixed pose."""
-    from .continuity import ease_rotation, rotvec
+    from .continuity import ease_rotation, orthogonalize, rotvec
     from .project import _above_plane
 
     for j, hand in enumerate((39, 12)):
@@ -216,7 +216,7 @@ def approach(local, root, rig, locked):
         old = local[:, hand].astype(float)
         if np.max(norm(rotvec(old[1:] @ tr(old[:-1])))) < np.deg2rad(42):
             continue
-        fore = to_global(local, rig.parents)[:, hand - 1].astype(float)
+        fore = orthogonalize(to_global(local, rig.parents)[:, hand - 1])
         p0 = rig.positions(local, root)[:, hand]
         new = old.copy()
         clearance = p0[:, 1] - 0.006

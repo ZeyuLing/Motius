@@ -12,6 +12,7 @@ from .continuity import (
     feasible_pole,
     floor_tuck,
     ground_hands,
+    orthogonalize,
     relax_limb,
     smooth_ends,
     smooth_limb_twist,
@@ -36,6 +37,8 @@ from .kinematics import (
     vec,
 )
 from .program import EFFECTORS, POLES, Program, positions, sample_track
+from .sole import above_plane as _above_plane
+from .sole import settle
 
 
 @dataclass
@@ -77,17 +80,25 @@ def runs(active):
 
 def planted(tips, height=0.115, speed=0.045, duration=3):
     """Conservative stationary ankle detection. No object trajectories are inferred."""
+    # The same stored 0.115 m is just above the Python float threshold
+    # after a float32 request is promoted for IK. Measure and solve in
+    # the same precision with a 0.1 micrometre tolerance on displacements.
+    tips = np.asarray(tips, dtype=np.float64)
+    tolerance = 1e-7
     mask = np.zeros(tips.shape[:2], bool)
     goals = tips.copy()
     for j in (2, 3):
         x = tips[:, j]
         distance = norm(np.diff(x, axis=0)) * FPS
-        still = np.minimum(np.r_[np.inf, distance], np.r_[distance, np.inf]) <= speed
-        for a, b in runs(still & (x[:, 1] <= height)):
+        still = (
+            np.minimum(np.r_[np.inf, distance], np.r_[distance, np.inf])
+            <= speed + tolerance * FPS
+        )
+        for a, b in runs(still & (x[:, 1] <= height + tolerance)):
             if b - a < duration:
                 continue
             center = np.median(x[a:b], axis=0)
-            if norm(x[a:b] - center).max() <= 0.012:
+            if norm(x[a:b] - center).max() <= 0.012 + tolerance:
                 goals[a:b, j] = center
                 mask[a:b, j] = True
     return goals, mask
@@ -251,18 +262,6 @@ def corrective_weight(current, goal, base, length):
     return 0.93 * smooth(maximum_filter1d(gate, 5, mode="nearest"), 1.15)
 
 
-def _above_plane(start, vector, clearance=0.002):
-    axis = unit(vector)
-    extent = np.maximum(norm(vector), 1e-8)
-    y = np.maximum(axis[:, 1], (clearance - start[:, 1]) / extent).clip(-1.0, 1.0)
-    out = axis.copy()
-    horizontal = unit(axis[:, ::2])
-    horizontal[norm(horizontal) < 0.5] = (0.0, 1.0)
-    out[:, ::2] = horizontal * np.sqrt(np.maximum(0.0, 1.0 - y * y))[:, None]
-    out[:, 1] = y
-    return shortest_arc(axis, out)
-
-
 def _stable_chain(reference, adjusted, rig, altered):
     """Use an adjusted chain only if contact, speed and smoothness are protected.
 
@@ -314,7 +313,7 @@ def _free_arms(output, rig, floor):
         if not (cosine < np.cos(np.radians(48))).any():
             continue
         if full is None:
-            g = to_global(action[:, BODY73].astype(float))
+            g = to_global(orthogonalize(action[:, BODY73]))
             full = rig.positions(action, output.root)
         lo, hi = ((39, 63), (12, 36))[j]
         allowance = np.maximum(0.043, full[:, lo, 1] - full[:, lo:hi, 1].min(1) + 0.002)
@@ -332,7 +331,7 @@ def _free_arms(output, rig, floor):
             continue
         use, *local = result
         for k, value in zip(idx, local):
-            action[use, k] = value[use]
+            action[use, k] = orthogonalize(value[use])
         final = rig.positions(action[use], output.root[use])[:, lo]
         output.residual[use, j] = norm(final - output.goals[use, j])
 
@@ -365,7 +364,7 @@ def project(
     if local.shape != (n, 73, 3, 3) or (program is not None and n != program.frames):
         raise ValueError("Inconsistent articulated timeline")
     original = local[:, BODY73].astype(np.float64)
-    g = to_global(original)
+    g = to_global(orthogonalize(original))
     root = curves[:, :3].astype(np.float64)
     b = rig.body.astype(np.float64)
     x = fk(g, b, root)
@@ -530,7 +529,7 @@ def project(
             toe_end = 67 if foot == 18 else 72
             use = 57 if foot == 22 else 63
             free = not curves[:, use - 6 : use].any()
-            lower = g[:, foot - 1]
+            lower = orthogonalize(g[:, foot - 1])
             for i in range(12 if continuity and free else 1):
                 if i:
                     # Projection into the ground half-space can introduce
@@ -553,7 +552,7 @@ def project(
                 g[:, foot] = pitch @ g[:, foot]
                 g[:, foot + 1] = curl @ pitch @ g[:, foot + 1]
     result = local.copy()
-    result[:, BODY73] = to_local(g)
+    result[:, BODY73] = orthogonalize(to_local(g))
     if frozen_upper:
         result[:, BODY73[:16]] = local[:, BODY73[:16]]
     final = fk(to_global(result[:, BODY73]), b, root)
@@ -621,6 +620,8 @@ def project(
             for j, (lo, hi) in enumerate(((39, 63), (12, 36), (70, 73), (65, 68))):
                 low = xyz[locked[:, j], lo:hi, 1].min(initial=0.0)
                 output.grip_penetration = max(output.grip_penetration, -float(low))
+    if guard and floor and continuity:
+        settle(output.local, local, output.root, rig, curves, locked, support)
     return output.check() if strict else output
 
 

@@ -81,8 +81,10 @@ def from_six(v):
 
 def quat_matrix(q):
     """Scalar-first quaternions. Normalize after reading the half precision cache."""
-    w, x, y, z = np.moveaxis(unit(q.astype(np.float32)), -1, 0)
-    r = np.empty((*w.shape, 3, 3), np.float32)
+    # Promote the storage format and keep the precision of iterative IK.
+    dtype = np.result_type(q.dtype, np.float32)
+    w, x, y, z = np.moveaxis(unit(q.astype(dtype, copy=False)), -1, 0)
+    r = np.empty((*w.shape, 3, 3), dtype)
     r[..., 0, 0] = 1 - 2 * (y * y + z * z)
     r[..., 0, 1] = 2 * (x * y - z * w)
     r[..., 0, 2] = 2 * (x * z + y * w)

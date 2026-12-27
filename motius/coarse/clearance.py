@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
-from .continuity import ease_rotation, matrix, rotvec
+from .continuity import ease_rotation, matrix, orthogonalize, rotvec
 from .interaction import controls
 from .kinematics import norm, shortest_arc, to_global, tr, unit, vec
 from .program import EFFECTORS, positions
@@ -89,7 +89,7 @@ def clear_digits(local, rig, root, locked, clearance=0.0002):
     for side, (start, stop) in enumerate(((39, 63), (12, 36))):
         if not locked[:, side].any() or xyz[:, start:stop, 1].min() >= threshold:
             continue
-        world = to_global(local.astype(float), rig.parents)
+        world = orthogonalize(to_global(local.astype(float), rig.parents))
         sideways = unit(world[:, start, ::2, 0])
         sideways[norm(sideways) < 0.5] = (1.0, 0.0)
         tree = {}

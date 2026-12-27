@@ -23,6 +23,15 @@ def matrix(v):
     )
 
 
+def orthogonalize(rot):
+    """Remove round-off before iterating world ↔ local frame transforms.
+
+    A transpose is the inverse only on SO(3). Repeated products with a
+    float32 frame and its transpose can amplify a tiny symmetric error.
+    """
+    return matrix(rotvec(np.asarray(rot, dtype=np.float64)))
+
+
 def _gate(speed, start=30.0, stop=65.0):
     t = ((np.rad2deg(speed) - start) / (stop - start)).clip(0.0, 1.0)
     t = t * t * (3 - 2 * t)

@@ -8,6 +8,7 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch import distributed as dist
 from torch.nn.parallel import DistributedDataParallel
@@ -103,6 +104,12 @@ def train(opts):
         if p
     }
     val = FrameBank(manifest, device, split="valid") if primary else None
+    if (
+        opts.angular < 0
+        or not np.isfinite(opts.angular)
+        or (opts.angular and drafts is None)
+    ):
+        raise ValueError("The angular prior needs drafts and a nonnegative weight")
     stats = bank.moments(opts.moving_frames)
     cfg = Config(
         width=opts.width,
@@ -125,6 +132,23 @@ def train(opts):
         alignment = Phases(
             opts.alignment, bank, drafts, index_sha, inputs_sha["drafts"]
         )
+    envelope = None
+    if opts.angular:
+        from .angular import Envelope
+
+        envelope = Envelope(fk.parents).fit(bank, quantile=opts.angular_quantile)
+        if primary:
+            atomic(
+                out / "envelope.json",
+                encode(
+                    {
+                        "index": index_sha,
+                        "seed": 915,
+                        "quantile": opts.angular_quantile,
+                        "table": envelope.table.cpu().tolist(),
+                    }
+                ),
+            )
     count = sum(p.numel() for p in net.parameters())
     if primary:
         spec = dict(
@@ -231,6 +255,8 @@ def train(opts):
                 opts.frames,
                 alignment,
                 opts.transfer,
+                envelope,
+                opts.angular,
             )
             loss = loss + opts.weak * weak
             logged = torch.cat((loss.detach()[None], logged[1:], fields))
@@ -284,6 +310,8 @@ def train(opts):
         names += ("weak", "endpoint", "derivative", "axis", "prior")
         if alignment is not None:
             names += ("transfer", "coverage")
+        if envelope is not None:
+            names += ("angular",)
     optimize(
         opts,
         net,
@@ -364,6 +392,13 @@ def cli():
     parser.add_argument("--transfer", type=float, default=1.0)
     parser.add_argument("--secondary-fraction", type=float, default=0.5)
     parser.add_argument("--draft-batch", type=int, default=24)
+    parser.add_argument(
+        "--angular",
+        type=float,
+        default=0.0,
+        help="Weight of the training-only empirical joint motion envelope",
+    )
+    parser.add_argument("--angular-quantile", type=float, default=0.99)
     parser.add_argument("--weak", type=float, default=0.4)
     parser.add_argument("--archive", type=int, nargs="*", default=[])
     opts = parser.parse_args()

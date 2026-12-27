@@ -111,7 +111,17 @@ def l2(x, eps=0.001):
 
 
 def consistency(
-    model, teacher, drafts, stats, fk, batch, frames, alignment=None, transfer=1.0
+    model,
+    teacher,
+    drafts,
+    stats,
+    fk,
+    batch,
+    frames,
+    alignment=None,
+    transfer=1.0,
+    envelope=None,
+    angular=0.0,
 ):
     """One noisy observation update. The reference supplies no wrist or ankle labels."""
     if alignment is None:
@@ -163,6 +173,10 @@ def consistency(
         cost, coverage = residual_loss(positions, world, c, valid, source, fk)
         total = total + transfer * cost
         details = [cost, coverage]
+    if envelope is not None:
+        cost = envelope.cost(world, c, valid)
+        total = total + angular * cost
+        details.append(cost)
     return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 
 
