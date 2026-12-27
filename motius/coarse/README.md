@@ -31,6 +31,8 @@ The parser is strict by default. When an external writer omits the final closing
 
 For unbound wrists near the inner reach limit, a straight blend can fold the elbow through an unstable orientation. The solver checks for sharp joint turns there and proposes rotations in a short neighborhood. It requires a lower peak angle, no increase in summed wrist error, wrist velocity error or positional jerk, and clearance of the floor. Explicit wrist targets stay fixed.
 
+The final pass in `project` also checks free wrist and ankle excursions. It considers the miss beyond the distance to the reachable shell of a two-bone limb. If this exceeds 35 mm, a banded trajectory fit proposes a smooth correction. Forward kinematics checks each candidate after conversion to the output precision. This keeps the root and distal world orientation fixed and preserves every attached or supported frame on that limb. The checks cover endpoint error, velocity error, elbow or knee and endpoint jerk, joint speed and floor clearance. They permit a residual when the target conflicts with the reach or motion constraints. Use `guard=False` to disable the guarded corrections. Frozen edits and rigid grips skip this final pass.
+
 ## Inference and editing
 
 ```bash

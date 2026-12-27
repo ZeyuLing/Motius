@@ -622,6 +622,18 @@ def project(
                 output.grip_penetration = max(output.grip_penetration, -float(low))
     if guard and floor and continuity:
         settle(output.local, local, output.root, rig, curves, locked, support)
+    if (
+        guard
+        and continuity
+        and floor
+        and 0 < soft < 1
+        and not frozen_upper
+        and not frozen_digits
+        and (program is None or all(b.get("palm_support") for b in program.bindings))
+    ):
+        from .recover import rescue
+
+        rescue(output, rig)
     return output.check() if strict else output
 
 
