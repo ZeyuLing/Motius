@@ -131,6 +131,10 @@ The author is optional. To use external drafts directly, prepare a JSON mapping 
 
 Paired supervision comes from a motion and its own inverse program. Independently generated drafts receive supervision on observable task coordinates, with the paired model as a soft reference for unconstrained rotations. Never use a different performance as a framewise label for a text-generated draft. The alternative retrieval path in `match` and `policy` follows the selected program's own fine label. Empirical distribution checks remain necessary when changing prompts, authors, guidance or decoding settings.
 
+Use `--draft-only` with `--init` and `--drafts` for a second stage that makes every training draw from the deployed author. Set the per-rank count with `--draft-batch`. A second authored bank and its sampling fraction work in this mode. The frozen paired checkpoint supplies the normalization, rig and rotation reference. The ordinary validation split stays fixed. No paired examples enter the gradient. Only the optional `--angular` calibration reads training motion to estimate the envelope. The data fingerprint distinguishes this update from a mixed run. Use `--resume` to retain the original frozen reference and optimizer state.
+
+This ablation matches the source of the conditions during adaptation. It cannot guarantee equal distributions under a change in prompts, action frequencies or the writer. Compare held-out authored controls and the original paired evaluation together before choosing a checkpoint.
+
 ### Independent tracks and rigid objects
 
 `Program.author` preserves each key track and its interpolation tangents. Pass a positive `stride` only to request lossy compression to shared knots. `Program.fit` remains the compression path for dense input. The independent format retains `root`, `body`, `tilt`, `Lhand`, `Rhand`, `Lfoot` and `Rfoot`, with optional bend tracks and orientation tracks ending in `Axis`. Angles in compiled tracks use radians. All other coordinates keep their source convention. A shared-knot program can also override selected channels with a `tracks` mapping.

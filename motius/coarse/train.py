@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 from .bank import FrameBank, validate
 from .engine import optimize, save_file
 from .flow import Config, MotionFlow, standardize
-from .kinematics import TIPS
+from .kinematics import TIPS, Rig
 from .objective import Positions, losses, masked, training_inputs
 from .pack import atomic, encode, file_hash
 from .sample import solve
@@ -75,17 +75,33 @@ def train(opts):
             "Use a new output directory or request an explicit resume"
         )
     manifest = validate(opts.index, opts.local_root, checksum=False)
+    if opts.drafts and (opts.draft_batch <= 0 or opts.frames < 3):
+        raise ValueError(
+            "Draft updates require a positive batch and at least three frames"
+        )
     if opts.drafts and not (opts.init or opts.resume):
         raise ValueError("Unpaired training requires a paired reference model")
-    bank = FrameBank(
-        manifest,
-        device,
-        rank=rank,
-        world=world,
-        policy=opts.policy,
-        mixture=opts.mixture,
-        balance=opts.balance,
-    )
+    if opts.draft_only:
+        if not opts.drafts or not np.isfinite(opts.weak) or opts.weak <= 0:
+            raise ValueError(
+                "Draft-only updates require drafts and a positive weak weight"
+            )
+        if opts.policy or opts.mixture or opts.alignment:
+            raise ValueError(
+                "Paired sampling or alignment is unavailable in draft-only mode"
+            )
+    rig = Rig(**manifest["rig"])
+    bank = None
+    if not opts.draft_only or opts.angular:
+        bank = FrameBank(
+            manifest,
+            device,
+            rank=rank,
+            world=world,
+            policy=opts.policy,
+            mixture=opts.mixture,
+            balance=opts.balance,
+        )
     if (opts.secondary_drafts or opts.alignment) and not opts.drafts:
         raise ValueError("Secondary drafts and alignment require a primary set")
     drafts = (
@@ -103,6 +119,10 @@ def train(opts):
         )
         if p
     }
+    if opts.draft_only:
+        # The reference supplies the rig and input statistics. No pair
+        # contributes a gradient, even if the angular envelope is calibrated.
+        inputs_sha["mode"] = "draft-only-v1"
     val = FrameBank(manifest, device, split="valid") if primary else None
     if (
         opts.angular < 0
@@ -110,7 +130,7 @@ def train(opts):
         or (opts.angular and drafts is None)
     ):
         raise ValueError("The angular prior needs drafts and a nonnegative weight")
-    stats = bank.moments(opts.moving_frames)
+    stats = None if opts.draft_only else bank.moments(opts.moving_frames)
     cfg = Config(
         width=opts.width,
         depth=opts.depth,
@@ -120,7 +140,7 @@ def train(opts):
     )
     net = MotionFlow(cfg).to(device)
     ema = copy.deepcopy(net).eval().requires_grad_(False)
-    fk = Positions(bank.rig.body).to(device)
+    fk = Positions(rig.body).to(device)
     opt = torch.optim.AdamW(
         net.parameters(), lr=opts.lr, betas=(0.9, 0.95), weight_decay=0.02, fused=gpu
     )
@@ -149,28 +169,9 @@ def train(opts):
                     }
                 ),
             )
+    if opts.draft_only:
+        bank = None
     count = sum(p.numel() for p in net.parameters())
-    if primary:
-        spec = dict(
-            **vars(opts),
-            params=count,
-            world=world,
-            index_sha=index_sha,
-            inputs_sha=inputs_sha,
-            input=manifest["summary"],
-            code=os.environ.get("CODE_SHA", "local"),
-        )
-        print(
-            "training",
-            count,
-            "parameters",
-            "cfg",
-            asdict(cfg),
-            "index",
-            index_sha,
-            flush=True,
-        )
-        atomic(out / "run.json", encode(spec))
     torch.manual_seed(opts.seed + rank)
     start = 0
     if opts.resume or opts.init:
@@ -179,6 +180,8 @@ def train(opts):
         )
         if Config(**weights["config"]) != cfg:
             raise ValueError("Checkpoint configuration differs")
+        if opts.draft_only and weights["rig"] != rig.as_dict():
+            raise ValueError("Draft-only reference and motion index use different rigs")
         ema.load_state_dict(weights["ema"])
         net.load_state_dict(weights["model"] if opts.resume else weights["ema"])
         stats = weights["stats"]
@@ -209,6 +212,27 @@ def train(opts):
         teacher.load_state_dict(weights["teacher"])
     if opts.resume or opts.init:
         del weights
+    if primary:
+        spec = dict(
+            **vars(opts),
+            params=count,
+            world=world,
+            index_sha=index_sha,
+            inputs_sha=inputs_sha,
+            input=manifest["summary"],
+            code=os.environ.get("CODE_SHA", "local"),
+        )
+        print(
+            "training",
+            count,
+            "parameters",
+            "cfg",
+            asdict(cfg),
+            "index",
+            index_sha,
+            flush=True,
+        )
+        atomic(out / "run.json", encode(spec))
     model = (
         DistributedDataParallel(
             net,
@@ -220,7 +244,7 @@ def train(opts):
         else net
     )
 
-    def step_loss():
+    def paired_loss():
         batch = bank.sample(opts.batch, opts.frames, views=not opts.one_view)
         inputs = training_inputs(
             batch,
@@ -244,6 +268,11 @@ def train(opts):
             opts.spin,
             opts.acceleration,
         )
+        return loss, logged
+
+    def step_loss():
+        if not opts.draft_only:
+            loss, logged = paired_loss()
         if teacher is not None:
             weak, fields = consistency(
                 model,
@@ -258,8 +287,12 @@ def train(opts):
                 envelope,
                 opts.angular,
             )
-            loss = loss + opts.weak * weak
-            logged = torch.cat((loss.detach()[None], logged[1:], fields))
+            if opts.draft_only:
+                loss = opts.weak * weak
+                logged = torch.cat((loss.detach()[None], fields[1:]))
+            else:
+                loss = loss + opts.weak * weak
+                logged = torch.cat((loss.detach()[None], logged[1:], fields))
         loss.backward()
         return logged
 
@@ -279,7 +312,7 @@ def train(opts):
         info = {
             "config": asdict(cfg),
             "ema": ema.state_dict(),
-            "rig": bank.rig.as_dict(),
+            "rig": rig.as_dict(),
             "stats": stats,
             "index_sha": index_sha,
             "inputs_sha": inputs_sha,
@@ -307,7 +340,8 @@ def train(opts):
 
     names = ("loss", "pose", "hand", "position", "speed", "tips")
     if teacher is not None:
-        names += ("weak", "endpoint", "derivative", "axis", "prior")
+        names = ("loss",) if opts.draft_only else (*names, "weak")
+        names += ("endpoint", "derivative", "axis", "prior")
         if alignment is not None:
             names += ("transfer", "coverage")
         if envelope is not None:
@@ -385,6 +419,11 @@ def cli():
         help="Exponent for inverse per-source sampling mass",
     )
     parser.add_argument("--drafts")
+    parser.add_argument(
+        "--draft-only",
+        action="store_true",
+        help="Adapt only on authored programs. Keep the paired model as a frozen reference.",
+    )
     parser.add_argument("--secondary-drafts")
     parser.add_argument(
         "--alignment", help="coarse.join archive for the primary drafts"
