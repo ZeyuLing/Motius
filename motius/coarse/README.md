@@ -497,3 +497,80 @@ wait for completion and propagate write errors. Each file is published
 atomically. A read-only archived step can share an inode with the latest
 EMA until the next atomic replacement. Resume from the self-contained
 `resume.pt`. Always write derived weights to a separate filename.
+
+## Exact elapsed time, prop events and unbound edits
+
+Use an explicit frame clock for a specified duration. At 30 fps a four-second
+clip starts at frame 0 and ends at frame 120, so both endpoints give 121
+samples. The writer emits strictly increasing integer frame numbers in
+`keys`. The compiler checks every row, then converts to the same pose
+timeline used by `keyframes`. The offline builder accepts
+`--notation fixed --elapsed 120` in both `requests` and `build`.
+The elapsed value belongs to the request digest and the bank recipe.
+For a legacy array of relative times, `fixed.recover` is a separate
+migration tool. It returns a conversion label. No recovery is implicit
+for the absolute clock.
+
+```python
+from motius.coarse.native import Recipe
+
+cfg = Recipe(
+    writer_id, notation="fixed", elapsed=120, palms="plant",
+    annotator=event_writer_id,
+)
+take, log = cfg.run(caption, write, sampler, annotate=write_events, seed=73, steps=8)
+take.final.check()
+```
+
+The optional event callback receives the caption and the pose rows with
+their accumulated timestamps and expanded hand coordinates. Supply a
+function that returns a JSON string. For a bank, add `annotator`,
+`annotation`, `annotation_request_sha` and `annotation_response_sha`
+to each response record. Compute the prompt with
+`cfg.annotation_request(caption, response)` and use the same annotator
+identifier with `build --annotator`. Omit the callback and identifier to
+use a single pass. An empty JSON object requests no special handling.
+
+* A `pulse` specifies zero-based row indices of stroke boundaries and the
+  total elapsed frames between the first and last boundary. Subdivisions
+  use integer frames. A simultaneous fixed total reallocates time outside
+  the pulse. Incompatible event counts and endpoints raise an error.
+* A `box` specifies two grip rows and three side lengths in centimetres.
+  A `bar` specifies a length and head radius in centimetres, which hand
+  is closer to the head, and the rows bounding the impact. The program
+  stores a shared rigid trajectory, offsets and socket orientations in
+  metres. The compiler derives these from the draft for a new prop.
+  For a supplied world trajectory, bind the actual object directly with
+  `interaction.scene`.
+* The network always receives `condition(staged)` with shape `[T,83]`.
+  Edited timings, world attachments and hand paths change executed motion.
+  Exact grip, foot and geometry requirements are also checked in the
+  projection stage. Evaluate the raw model and the projected result
+  separately. The box uses joint segments and the tool uses skeletal
+  capsules. The shaft test excludes the gripping hands and distal
+  forearms. These checks do not certify skin, clothing, dynamics or
+  unobserved weapon contacts.
+
+`edit.replace_gait(attack, walk)` copies root translation and both foot
+tracks between independent, unbound core programs with equal clocks and
+interpolation charts. It retains the upper tracks and returns a new
+program that can be edited again. Refining it leaves room for the upper
+body to change. For literal preservation of the original upper pose, call
+`edit.walk_edit` with the original local rotations and `rotate_path=False`.
+The latter copies all 63 upper joints and compensates the legs.
+
+`edit.retarget` takes a projected performance, its executed curves, the
+program and two Vicon73 rigs. By default every bound world trajectory
+stays fixed. With `movable=True`, a shared displacement can follow the
+new body between protected frames. Add explicit frame indices to
+`world_pins` to protect additional positions. The returned displacement
+must also be applied when displaying the object. The ground, the original
+contact clock and fixed pins constrain the correction. If a binding cannot
+be reached within the correction budgets, strict mode rejects it.
+
+For mixed training, `--coherence` adds an optional loss on third differences
+of unobserved joint motion. A regression fitted on paired training crops
+accounts for the contribution of the commanded trunk axes and endpoints.
+This leaves deliberate rapid motion available to the refiner. It requires
+paired examples and text drafts, adds no learned inputs at inference, and
+defaults to zero.

@@ -662,6 +662,25 @@ def project(
             from .balance import balance
 
             balance(output, rig)
+    if program is not None and any(
+        "shaft_length" in v or "head_radius" in v for v in program.bindings
+    ):
+        from .shaft_clearance import avoid
+        from .shaft_clearance import geometry as shaft_geometry
+
+        tool = shaft_geometry(program, prop_offset)
+        output.local, hits = avoid(rig, output.local, output.root, tool, floor)
+        output.surface_hits += hits
+        if floor:
+            base, head, r, h = tool
+            output.grip_penetration = max(
+                output.grip_penetration,
+                r - float(base[:, 1].min()),
+                h - float(head[:, 1].min()),
+            )
+        output.residual = norm(
+            rig.positions(output.local, output.root)[:, BODY73[TIPS]] - output.goals
+        )
     return output.check() if strict else output
 
 

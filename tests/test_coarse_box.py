@@ -102,3 +102,47 @@ def test_parallel_slab_edges():
     np.testing.assert_array_equal(
         touch(a, b, np.array([0.1, 0.2, 0.3])), [True, False, True, True]
     )
+
+
+def test_short_arm_reaches_the_side_around_the_corner():
+    from motius.coarse.surface import Box, _outward
+
+    # A bent elbow just behind a wide box. A pinned grip by itself allows
+    # the forearm to pass through its side. Do not move the grip to fix it.
+    rig, *_ = hands()
+    anchor = np.array([0.002, 0.537, -0.216])
+    points = np.array(
+        [
+            anchor,
+            [-0.096, 0.425, -0.200],
+            [-0.214, 0.207, -0.125],
+            [-0.238, 0.0, -0.075],
+        ]
+    )
+    rig.offsets[10:13] = np.diff(points, axis=0)
+    q = np.tile(np.eye(3), (15, 73, 1, 1))
+    rot = np.tile(np.eye(3), (15, 1, 1))
+    pos = np.zeros((15, 3))
+    pos[:, 1] = 0.5
+    root = pos + anchor - rig.positions(q, pos * 0)[:, 9]
+    box = Box(
+        pos,
+        rot,
+        np.array([0.220, 0.180, 0.180]),
+        [
+            (
+                {"joint": "Rhand", "start": 0, "end": 14},
+                np.eye(3),
+                np.array([-1.0, 0.0, 0.0]),
+            )
+        ],
+    )
+    x = rig.positions(q, root) - pos[:, None]
+    assert touch(x[:, 11], x[:, 12], box.extent).all()
+    out = _outward(rig, q, root, box)
+    f = rig.positions(out, root) - pos[:, None]
+    assert not touch(f[:, 9:12], f[:, 10:13], box.extent).any()
+    np.testing.assert_allclose(x[:, 12:], f[:, 12:], atol=2e-6)
+    np.testing.assert_allclose(x[:, :10], f[:, :10], atol=2e-6)
+    np.testing.assert_allclose(to_global(out, rig.parents)[:, 12], rot, atol=2e-6)
+    np.testing.assert_allclose(_outward(rig, out, root, box), out, atol=2e-6)

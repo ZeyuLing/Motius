@@ -43,7 +43,7 @@ def setup_training(tmp_path, monkeypatch):
         def moments(self, coord):
             return m.stats
 
-        def sample(self, n, frames, views):
+        def sample(self, n, frames, views=True):
             c = torch.tensor(condition(p.execute()))[None, :frames].repeat(n, 1, 1)
             return (
                 c,
@@ -179,3 +179,21 @@ def test_async_mixed_restart_matches_serial(setup_training):
     for field in ("model", "ema", "optimizer", "teacher", "rng", "stats"):
         for snapshot in (v, u):
             torch.testing.assert_close(ref[field], snapshot[field], atol=0, rtol=0)
+
+
+def test_coherence_training_and_resume_guard(setup_training, tmp_path):
+    run, _, _ = setup_training
+    folder = tmp_path
+    with pytest.raises(ValueError, match="Coherence"):
+        run("invalid", "--draft-only", "--coherence", "0.5")
+    run("shared", "--coherence", "0.5", "--stop-at", "2")
+    assert (folder / "shared" / "coherence.json").is_file()
+    row = json.loads((folder / "shared" / "train.jsonl").read_text().splitlines()[0])
+    assert "coherence" in row
+    with pytest.raises(ValueError, match="Changing training data"):
+        run("shared", "--coherence", "0.3", resume=True)
+    split = run("shared", "--coherence", "0.5", resume=True)
+    whole = run("whole", "--coherence", "0.5")
+    assert split["step"] == 4
+    for k in ("model", "coherence_table", "ema", "rng"):
+        torch.testing.assert_close(split[k], whole[k], atol=0, rtol=0)

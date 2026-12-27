@@ -107,6 +107,14 @@ def train(opts):
         raise ValueError("Rollout steps require streaming crops or draft inputs")
     rig = Rig(**manifest["rig"])
     bank = None
+    if (
+        opts.coherence < 0
+        or not np.isfinite(opts.coherence)
+        or (opts.coherence and (not opts.drafts or opts.draft_only or opts.frames < 4))
+    ):
+        raise ValueError(
+            "Coherence requires paired and draft inputs and at least four frames"
+        )
     if not opts.draft_only or opts.angular:
         bank = FrameBank(
             manifest,
@@ -146,6 +154,8 @@ def train(opts):
     }
     if opts.ground:
         inputs_sha["ground"] = opts.ground
+    if opts.coherence:
+        inputs_sha["coherence"] = opts.coherence
     if opts.draft_only:
         # The reference supplies the rig and input statistics. No pair
         # contributes a gradient, even if the angular envelope is calibrated.
@@ -236,6 +246,26 @@ def train(opts):
             torch.set_rng_state(restore("rng"))
             if gpu:
                 torch.cuda.set_rng_state(restore("cuda_rng"))
+    coherence = None
+    if opts.coherence:
+        from .coherence import Coherence
+
+        coherence = Coherence(fk)
+        if opts.resume:
+            coherence.restore(weights.get("coherence_table"))
+        else:
+            coherence.fit(bank)
+        if primary:
+            atomic(
+                out / "coherence.json",
+                encode(
+                    {
+                        "index": index_sha,
+                        "seed": 2085,
+                        "table": coherence.table.cpu().tolist(),
+                    }
+                ),
+            )
     teacher = copy.deepcopy(ema) if drafts is not None else None
     if opts.resume and teacher is not None:
         teacher.load_state_dict(weights["teacher"])
@@ -324,6 +354,8 @@ def train(opts):
                 opts.angular,
                 opts.roll_steps,
                 opts.ground,
+                coherence,
+                opts.coherence,
             )
             if opts.draft_only:
                 loss = opts.weak * weak
@@ -363,6 +395,11 @@ def train(opts):
             {
                 "model": net.state_dict(),
                 "optimizer": opt.state_dict(),
+                **(
+                    {"coherence_table": coherence.table}
+                    if coherence is not None
+                    else {}
+                ),
                 "teacher": teacher.state_dict() if teacher is not None else None,
                 "rng": cpu_rng,
                 "cuda_rng": cuda_rng,
@@ -383,6 +420,8 @@ def train(opts):
             names += ("angular",)
         if opts.ground:
             names += ("ground",)
+        if opts.coherence:
+            names += ("coherence",)
     with Checkpoints(out, primary and opts.async_save) as checkpoints:
         optimize(
             opts,
@@ -475,6 +514,12 @@ def cli():
         help="Exponent for inverse per-source sampling mass",
     )
     parser.add_argument("--drafts")
+    parser.add_argument(
+        "--coherence",
+        type=float,
+        default=0.0,
+        help="Weight for third differences outside the motion shared with the controls",
+    )
     parser.add_argument(
         "--draft-only",
         action="store_true",

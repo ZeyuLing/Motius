@@ -352,6 +352,170 @@ def _approach(rig, q, root, box, cost, nearest, floor):
     return out
 
 
+def _release(rig, q, root, box, target, cost, hits, floor):
+    """Extend only the offending hand's release when a free digit cuts a corner.
+
+    A rigid palm constraint ends at its exact prescribed frame. The finger
+    curl may otherwise resume inside the face when the wrist is still close.
+    Find the shortest smooth extension of the palm pose that clears the box.
+    Reject candidates that touch a new segment or pass through the floor.
+    """
+    from .project import fade
+
+    for side, wrist in enumerate((39, 12)):
+        fingers = slice(wrist, wrist + 23)
+        free = np.isfinite(cost[:, side]) & (cost[:, side] > 0)
+        risky = hits[:, fingers].any(1) & free
+        if not np.any(risky):
+            continue
+        # The shoulder and wrist centre do not move. Interpolate the hand
+        # on SO(3), taking the grip of the nearest interval on that side.
+        t = np.flatnonzero(free & (fade(risky, 28) > 0))
+        hand = slice(wrist, wrist + 24)
+        sm = q[t, hand].copy()
+        trial = q[t].copy()
+        b = box.center[t]
+        rt = tr(box.rotation[t, None])
+        src = rig.parents[wrist + 1 : wrist + 24]
+        # A blend can move the collision to the next frame. Grow the
+        # required interval before fading so no secondary hit is accepted.
+        t0 = np.zeros(len(q), bool)
+        t0[t] = True
+        amount = fade(risky, 8) * free
+        for scale in (0.08, 0.15, 0.25, 0.4, 0.6, 0.85, 1.0, 1.0, 1.0, 1.0, 1.0):
+            if np.any((amount > 0) & ~t0):
+                break
+            trial[:, hand] = _blend(sm, target[t, hand], amount[t] * scale)
+            x = rig.positions(trial, root[t])
+            p = vec(rt, x - b[:, None])
+            blocked = touch(p[:, src], p[:, wrist + 1 : wrist + 24], box.extent)
+            if floor:
+                blocked |= x[:, wrist + 1 : wrist + 24, 1] < -0.001
+            if not blocked.any():
+                q[t, hand] = trial[:, hand]
+                hits[t, fingers] = blocked
+                break
+            if scale == 1.0:
+                extra = t[blocked.any(1)]
+                if risky[extra].all():
+                    break
+                risky[extra] = True
+                amount = fade(risky, 8) * free
+    return q, hits
+
+
+def _outward(rig, q, root, box):
+    """Re-solve a three-link arm from the wrist if a forearm crosses a face.
+
+    The feasible forearm direction lies in a cone centred on the vector
+    from the wrist to the clavicle anchor. Move it toward the outward face
+    normal. The other endpoint uniquely defines a shoulder circle. Use the
+    closest point on that circle and keep the actual wrist pose unchanged.
+    """
+    source = rig.positions(q, root)
+    world = to_global(q, rig.parents)
+    changed = False
+    frame = tr(box.rotation)
+    views = vec(frame[:, None], source - box.center[:, None])
+    for side, base in (("Lhand", 37), ("Rhand", 10)):
+        if _arm_clearance(views, world, rig, box, side, base):
+            changed = True
+    return to_local(world, rig.parents) if changed else q
+
+
+def _arm_clearance(views, world, rig, box, side, base):
+    """Adjust one shoulder, elbow and forearm in the common carrier frame."""
+    i = base - 1
+    orig = views[:, i : i + 4]
+    anchor, shoulder, elbow, wrist = orig.transpose(1, 0, 2)
+
+    def collide(a, b, c, r=0):
+        return touch(a, b, box.extent + r) | touch(b, c, box.extent + r)
+
+    bad = collide(shoulder, elbow, wrist)
+    if not bad.any():
+        return False
+    normal = np.zeros_like(anchor)
+    for a, pose, n in box.grips:
+        if a["joint"] == side:
+            normal[a["start"] : a["end"] + 1] = pose @ n
+    active = norm(normal) > 0.5
+    if not np.any(bad & active):
+        return False
+    frames = np.flatnonzero(active)
+    t = np.arange(len(views))
+    right = np.searchsorted(frames, t).clip(max=len(frames) - 1)
+    left = np.maximum(0, right - 1)
+    nearest = np.where(
+        t - frames[left] <= frames[right] - t, frames[left], frames[right]
+    )
+    normal = normal[nearest]
+    span = norm(rig.offsets[base : base + 3])
+    a, b, c = span
+    d = unit(anchor - wrist)
+    length = norm(anchor - wrist)
+    axis = unit(normal - (normal * d).sum(-1, keepdims=True) * d)
+    # Leave a small elbow reserve where feasible.
+    limit = np.maximum(length - c + 1e-6, a + b - 0.0015)
+    cosine = ((length**2 + c * c - limit**2) / (2 * length * c).clip(1e-7)).clip(-1, 1)
+    cos = np.maximum(cosine, (d * normal).sum(-1)).clip(-1, 1)
+    tangent = d * cos[:, None] + axis * np.sqrt(1 - cos**2)[:, None]
+    current = unit(elbow - wrist)
+    # Restrict the blend to a neighbourhood of the affected interval.
+    # The other side of a long clip may not involve a box at all.
+    allowed = maximum_filter1d(bad, 41)
+
+    def path(u):
+        v = unit(
+            current[:, None] * (1 - u[..., None]) + tangent[:, None] * u[..., None]
+        )
+        e = wrist[:, None] + c * v
+        le = norm(e - anchor[:, None])
+        direction = unit(e - anchor[:, None])
+        pole = shoulder[:, None] - anchor[:, None]
+        pole = unit(pole - direction * (pole * direction).sum(-1, keepdims=True))
+        offset = (a * a + le * le - b * b) / (2 * le.clip(1e-8))
+        radius = np.sqrt((a * a - offset**2).clip(0))
+        s = anchor[:, None] + direction * offset[..., None] + pole * radius[..., None]
+        valid = (le >= abs(a - b)) & (le <= a + b) & (norm(pole) > 0.99)
+        return s, e, valid
+
+    values = np.linspace(0, 1, 51)
+    s, e, ok = path(values[None])
+    ok &= ~touch(anchor[:, None], s, box.extent)
+    for z in (s, e):
+        ok &= box.center[:, 1, None] + (box.rotation[:, None, 1] * z).sum(-1) > 0.001
+    hit = collide(s, e, wrist[:, None])
+    clearance = collide(s, e, wrist[:, None], 0.003)
+    score = values[None] ** 2 + 2000 * hit + 1.6 * clearance + 1e6 * (~ok)
+    score[~allowed, 1:] = 1e8
+    score[:, 0] = 2000 * bad + 1.6 * collide(shoulder, elbow, wrist, 0.003)
+    weights = _choose(score, values, 90.0)
+    v = weights.copy()
+    for sigma in (2.8, 1.6, 0.9, 0.45):
+        w = gaussian_filter1d(v, sigma)
+        s, e, ok = path(w[:, None])
+        ok &= ~collide(s, e, wrist[:, None]) & ~touch(anchor[:, None], s, box.extent)
+        for z in (s, e):
+            ok &= (
+                box.center[:, 1, None] + (box.rotation[:, None, 1] * z).sum(-1) > 0.001
+            )
+        v = np.where(ok[:, 0] & allowed, w, v)
+    s, e, ok = path(v[:, None])
+    corrected = np.stack((anchor, s[:, 0], e[:, 0], wrist), 1)
+    ray = unit(np.diff(orig, axis=1))
+    goal = unit(np.diff(corrected, axis=1))
+    rot = box.rotation[:, None]
+    use = (v > 1e-6) & ok[:, 0]
+    delta = shortest_arc(vec(rot, ray), vec(rot, goal))
+    hit = collide(s[:, 0], e[:, 0], wrist) | touch(anchor, s[:, 0], box.extent)
+    use &= ~hit & allowed
+    if np.any(use & bad):
+        world[use, i : i + 3] = delta[use] @ world[use, i : i + 3]
+        return True
+    return False
+
+
 def solve(rig, local, root, box, floor=True):
     """Correct near-singular shoulders, elbow/knee swing and flat hands."""
     from .project import fade
@@ -372,6 +536,7 @@ def solve(rig, local, root, box, floor=True):
     q = _approach(rig, q, root, box, cost, nearest, floor)
     q = flex(rig, q, root, b, r, ext, 0.014)
     q = shift(rig, q, root, b, r, ext)
+    q = _outward(rig, q, root, box)
     world = to_global(q, rig.parents)
     desired = q.copy()
     for number, (a, grip, n) in enumerate(box.grips):
@@ -401,4 +566,6 @@ def solve(rig, local, root, box, floor=True):
     if floor:
         for j in (12, 39):
             hits[:, j - 1 : j + 23] |= x[:, j : j + 24, 1] < -0.001
+    if hits.any():
+        output, hits = _release(rig, output, root, box, desired, cost, hits, floor)
     return output, int(hits.sum())

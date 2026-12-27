@@ -144,6 +144,8 @@ def consistency(
     angular=0.0,
     roll_steps=0,
     ground=0.0,
+    coherence=None,
+    coherence_weight=0.0,
 ):
     """One noisy observation update. The reference supplies no wrist or ankle labels."""
     if alignment is None:
@@ -213,6 +215,12 @@ def consistency(
 
         loss = penetration(positions, plane, valid)
         total = total + ground * loss
+        details.append(loss)
+    if coherence_weight:
+        if coherence is None:
+            raise ValueError("Missing calibration for motion coherence")
+        loss = coherence.cost(positions, c, valid)
+        total = total + coherence_weight * loss
         details.append(loss)
     return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 

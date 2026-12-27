@@ -317,24 +317,63 @@ def retarget(
         d = ((y[:, [39, 12]] - desired[:, :2]) * grip[..., None]).sum(1)
         d /= np.maximum(1, grip.sum(1))[:, None]
         translation = interpolate(indices, d[indices], np.arange(n))
+        from .shaft_clearance import geometry as shaft
         from .surface import geometry
 
         box = geometry(program)
+        tool = shaft(program)
+        gap = None
         if box is not None:
-            # A crate resting on the floor stays there. No box may pass
-            # through that plane, including during approach and release.
-            pinned |= box.gap <= 0.0005
+            gap = box.gap
+        elif tool is not None:
+            end, head, r, h = tool
+            gap = np.minimum(end[:, 1] - r, head[:, 1] - h)
+        if gap is not None:
+            pinned |= gap <= 0.0005
         if pinned.any():
-            translation = fair(translation, np.zeros_like(translation), pinned, 240.0)
-            translation[pinned] = 0.0
-        if box is not None:
-            translation[:, 1] = np.maximum(translation[:, 1], -np.maximum(0.0, box.gap))
+            # The free flight follows the target body. Smooth the correction
+            # rather than the action, leaving its impact frame and velocity cues intact.
+            translation = fair(
+                translation, np.zeros_like(translation), pinned, 240.0, relative=False
+            )
+            if gap is not None:
+                # Retain a clearance reserve before impact and over the feet.
+                if box is not None:
+                    # Suppress horizontal changes near a placement. Its original
+                    # ground path has already been cleared against the feet.
+                    lift = ((gap - 0.025) / 0.125).clip(0, 1)
+                    translation[:, ::2] *= (lift * lift * (3 - 2 * lift))[:, None]
+                space = (gap - (0.068 if box is not None else 0.003)).clip(0)
+                room = 0.78 * space**2 / (space + 0.024)
+                # Smooth lower bound. Use the unconstrained arc away from it.
+                for _ in range(4):
+                    translation[:, 1] = np.maximum(translation[:, 1], -room)
+                    translation[:, 1] = smooth(translation[:, 1], 1.35)
+                    translation[pinned, 1] = 0.0
+                translation[:, 1] = np.maximum(translation[:, 1], -room)
+            translation[pinned] = 0
         desired[:, :2] += translation[:, None]
     if min(root_limit, balance_limit) < 0:
         raise ValueError("Invalid pelvis displacement budget")
     if balance and (not movable or pinned.any()) and grip.any():
         importance = (world | source.support).astype(float)
         offset = share_correction(y, desired, importance)
+        if any("box" in a for a in program.bindings):
+            # The side faces constrain the *approach* of the forearm. Near
+            # straight arms may reach the marker through the box. Reserve
+            # enough arm length for the elbow to swing around the corner.
+            base = y[:, [37, 10]]
+            reach = np.linalg.norm(target.offsets[[38, 11]], axis=-1) + np.linalg.norm(
+                target.offsets[[39, 12]], axis=-1
+            )
+            for _ in range(5):
+                delta = desired[:, :2] - base - offset[:, None]
+                dist = np.linalg.norm(delta, axis=-1)
+                move = (dist - (reach - 0.024)).clip(0) * grip
+                step = delta * (move / dist.clip(1e-7))[:, :, None]
+                offset += smooth(
+                    step.sum(1) / np.maximum(1, (move > 0).sum(1))[:, None], 1.8
+                )
         offset *= np.minimum(
             1.0, balance_limit / np.maximum(np.linalg.norm(offset, axis=-1), 1e-8)
         )[:, None]
@@ -369,3 +408,30 @@ def retarget(
         prop_offset=translation,
     )
     return result, translation
+
+
+def replace_gait(source, locomotion):
+    """Edit a straight path without resampling independent upper-body curves.
+
+    Both clocks and coordinate charts must agree. The source supplies all
+    body rotations and both wrists. The donor supplies root translation and
+    both ankle paths. Exact world bindings remain an explicit separate edit.
+    """
+    from copy import deepcopy
+
+    from .program import CORE_TRACKS
+
+    if source.frames != locomotion.frames or source.chart != locomotion.chart:
+        raise ValueError("Match timelines and interpolation charts first")
+    for obj in (source, locomotion):
+        if obj.bindings or set(obj.tracks) != set(CORE_TRACKS):
+            raise ValueError("Expected unbound independent core tracks")
+    tracks = deepcopy(source.tracks)
+    for k in ("root", "Lfoot", "Rfoot"):
+        tracks[k] = deepcopy(locomotion.tracks[k])
+    return Program.independent(
+        source.frames,
+        tracks,
+        events=sorted(set(source.events) | set(locomotion.events)),
+        chart=source.chart,
+    )

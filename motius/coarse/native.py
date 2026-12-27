@@ -32,7 +32,13 @@ Choose a natural duration yourself, N from 24 to 270 frames inclusive.
 Caption: """
 
 
-def template(notation):
+def template(notation, elapsed=None):
+    if notation == "fixed":
+        from .fixed import template as absolute
+
+        return absolute(elapsed)
+    if elapsed is not None:
+        raise ValueError("Use the fixed notation to set an exact duration")
     if notation == "tracks":
         return TEMPLATE
     if notation == "keyframes":
@@ -42,10 +48,10 @@ def template(notation):
     raise ValueError("Unknown program notation")
 
 
-def request(caption, notation="tracks"):
+def request(caption, notation="tracks", elapsed=None):
     if not isinstance(caption, str) or not caption.strip():
         raise ValueError("Expected a nonempty caption")
-    return template(notation) + caption
+    return template(notation, elapsed) + caption
 
 
 def digest(text):
@@ -67,9 +73,22 @@ class Recipe:
     repair: bool = False
     clock: CaptionClock | MotionClock | None = None
     notation: str = "tracks"
+    annotator: str | None = None
+    meter: bool = True
+    elapsed: int | None = None
 
     def __post_init__(self):
-        template(self.notation)
+        template(self.notation, self.elapsed)
+        if self.elapsed is not None and self.clock is not None:
+            raise ValueError("An exact duration supersedes duration estimation")
+        if self.annotator is not None and (
+            not isinstance(self.annotator, str)
+            or not self.annotator.strip()
+            or self.notation not in ("keyframes", "fixed")
+        ):
+            raise ValueError("Use a named event annotator with the keyframe notation")
+        if type(self.meter) is not bool:
+            raise ValueError("Expected a boolean meter option")
         if not self.writer.strip() or self.palms not in (None, "plant", "slide"):
             raise ValueError("Invalid writer or support policy")
 
@@ -84,21 +103,69 @@ class Recipe:
         }
 
     def identity(self, rig):
+        fields = {} if self.elapsed is None else {"elapsed": self.elapsed}
+        if self.annotator is not None:
+            from .events import TEMPLATE as cues
+
+            fields["events"] = {
+                "annotator": self.annotator,
+                "template": digest(cues),
+                "meter": self.meter,
+                "version": 1,
+            }
         return dict(
+            **fields,
             version=2 if self.clock is not None and self.palms else 1,
             **({"clock": self.clock.identity()} if self.clock is not None else {}),
             writer=self.writer,
             palms=self.palms,
             repair=self.repair,
-            template=digest(template(self.notation)),
+            template=digest(template(self.notation, self.elapsed)),
             **({"notation": self.notation} if self.notation != "tracks" else {}),
             rig=digest(encode(rig.as_dict())),
             **self.options,
         )
 
-    def compile(self, response, *, caption=None, rig=None):
-        data, repair_at = parse_json(response, repair=self.repair)
-        if self.notation == "keyframes":
+    def annotation_request(self, caption, response):
+        """Only the motion draft and original caption are visible on this pass."""
+        if self.annotator is None:
+            raise ValueError("No annotation pass configured")
+        from .events import request as cue_request
+
+        data, _ = self._decode(response)
+        return cue_request(caption, data)
+
+    def _decode(self, response):
+        data, at = parse_json(response, repair=self.repair)
+        if self.notation == "fixed":
+            from .fixed import elapsed_rows
+
+            data = elapsed_rows(data, self.elapsed)
+        return data, at
+
+    def compile(self, response, *, caption=None, rig=None, annotation=None):
+        data, repair_at = self._decode(response)
+        if self.annotator is not None:
+            from .events import compile_events
+
+            if not isinstance(annotation, str):
+                raise ValueError("Missing event annotation")
+            cue = json.loads(annotation)
+            if not isinstance(cue, dict):
+                raise ValueError("Expected an annotation object")
+            if cue:
+                program, _, _ = compile_events(
+                    data,
+                    cue,
+                    rig,
+                    meter=self.meter,
+                    palms=self.palms,
+                    total=self.elapsed,
+                )
+                return program, repair_at
+        elif annotation is not None:
+            raise ValueError("Unexpected event annotation")
+        if self.notation in ("keyframes", "fixed"):
             from .keyframes import decode
 
             data = decode(data)
@@ -139,7 +206,7 @@ class Recipe:
         program = compile_program(data, palms=self.palms)
         return program, repair_at
 
-    def run(self, caption, write, sampler, **kwargs):
+    def run(self, caption, write, sampler, *, annotate=None, **kwargs):
         """Run the writer in a fresh context and return a replayable response."""
         disallowed = kwargs.keys() & {
             "level",
@@ -150,11 +217,29 @@ class Recipe:
         }
         if disallowed:
             raise ValueError("Compiler options belong to the recipe")
-        text = request(caption, self.notation)
+        if (annotate is None) != (self.annotator is None):
+            raise ValueError("Event callback does not match recipe")
+        text = request(caption, self.notation, self.elapsed)
         response = write(text)
-        program, offset = self.compile(response, caption=caption, rig=sampler.rig)
+        meta = {}
+        if annotate is not None:
+            prompt = self.annotation_request(caption, response)
+            reply = annotate(prompt)
+            meta = {
+                "annotator": self.annotator,
+                "annotation": reply,
+                "annotation_request_sha": digest(prompt),
+                "annotation_response_sha": digest(reply),
+            }
+        program, offset = self.compile(
+            response,
+            caption=caption,
+            rig=sampler.rig,
+            annotation=meta.get("annotation"),
+        )
         animation = refine(sampler, program, **self.options, **kwargs)
         return animation, {
+            **meta,
             "writer": self.writer,
             "response": response,
             "request_sha": digest(text),
@@ -177,7 +262,7 @@ def lines(path):
                 yield row
 
 
-def jobs(rows, writer, split, notation="tracks"):
+def jobs(rows, writer, split, notation="tracks", elapsed=None):
     seen = set()
     for row in rows:
         key = row["key"]
@@ -186,7 +271,7 @@ def jobs(rows, writer, split, notation="tracks"):
         if row["split"] != split or not row.get("asset"):
             raise ValueError("Wrong source split or missing asset")
         seen.add(key)
-        text = request(row["caption"], notation)
+        text = request(row["caption"], notation, elapsed)
         yield {
             "key": key,
             "asset": row["asset"],
@@ -241,16 +326,43 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                 if row["writer"] != recipe.writer:
                     raise ValueError(f"Different writer for {key}")
                 if "prompt" in row and row["prompt"] != request(
-                    row["caption"], recipe.notation
+                    row["caption"], recipe.notation, recipe.elapsed
                 ):
                     raise ValueError(f"Unmatched prompt for {key}")
                 if (
-                    digest(request(row["caption"], recipe.notation))
+                    digest(request(row["caption"], recipe.notation, recipe.elapsed))
                     != row["request_sha"]
                     or digest(row["response"]) != row["response_sha"]
                 ):
                     raise ValueError(f"Request or response changed for {key}")
-                p, at = recipe.compile(row["response"], caption=row["caption"], rig=rig)
+                event_hashes = {}
+                if recipe.annotator is not None:
+                    prompt = recipe.annotation_request(row["caption"], row["response"])
+                    if row.get("annotator") != recipe.annotator or not isinstance(
+                        row.get("annotation"), str
+                    ):
+                        raise ValueError(
+                            f"Missing or different event annotator for {key}"
+                        )
+                    event_hashes = {
+                        "annotation_request_sha": digest(prompt),
+                        "annotation_response_sha": digest(row["annotation"]),
+                    }
+                    if any(row.get(k) != v for k, v in event_hashes.items()):
+                        raise ValueError(f"Annotation changed for {key}")
+                elif set(row) & {
+                    "annotator",
+                    "annotation",
+                    "annotation_request_sha",
+                    "annotation_response_sha",
+                }:
+                    raise ValueError(f"Extra event metadata for {key}")
+                p, at = recipe.compile(
+                    row["response"],
+                    caption=row["caption"],
+                    rig=rig,
+                    annotation=row.get("annotation"),
+                )
                 if p.frames < 3:
                     raise ValueError(f"Insufficient duration for {key}")
                 curves, staged, inverse = execution(p, rig, **recipe.options)
@@ -261,6 +373,7 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                     k: row[k] for k in ("key", "asset", "request_sha", "response_sha")
                 }
                 record.update(
+                    **event_hashes,
                     program=p.to_dict(),
                     repair_at=at,
                     observation_sha=hashlib.sha256(x).hexdigest(),
@@ -312,13 +425,28 @@ def main():
         p.add_argument("input", type=Path)
         p.add_argument("output", type=Path)
         p.add_argument("--writer", required=True)
-        p.add_argument("--notation", choices=("tracks", "keyframes"), default="tracks")
+        p.add_argument(
+            "--notation", choices=("tracks", "keyframes", "fixed"), default="tracks"
+        )
+        p.add_argument(
+            "--elapsed",
+            type=int,
+            help="Exact duration in frames for --notation fixed. A duration of 120 yields 121 samples, including both endpoints.",
+        )
         p.add_argument("--split", default="train", choices=("train", "valid", "test"))
         return p
 
     command("requests")
     p = command("build")
     p.add_argument("--rig", type=Path, required=True)
+    p.add_argument(
+        "--annotator", help="Verify and compile an additional event response per input"
+    )
+    p.add_argument(
+        "--preserve-subdivision",
+        action="store_true",
+        help="Preserve the within-beat tempo when fitting pulses",
+    )
     p.add_argument("--index", type=Path)
     p.add_argument("--repair-array", action="store_true")
     p.add_argument("--palm-support", choices=("plant", "slide"))
@@ -342,7 +470,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=a.output.parent) as root:
             tmp = Path(root) / "requests"
             with tmp.open("x", encoding="utf-8") as f:
-                for r in jobs(lines(a.input), a.writer, a.split, a.notation):
+                for r in jobs(lines(a.input), a.writer, a.split, a.notation, a.elapsed):
                     f.write(encode(r) + "\n")
             tmp.rename(a.output)
         return
@@ -371,7 +499,14 @@ def main():
         encoder = Encoder(a.text_encoder, a.text_device)
         clock = prior.clock(a.encoder_id, encoder.embed, proxy)
     recipe = Recipe(
-        a.writer, a.palm_support, a.repair_array, clock=clock, notation=a.notation
+        a.writer,
+        a.palm_support,
+        a.repair_array,
+        clock=clock,
+        notation=a.notation,
+        elapsed=a.elapsed,
+        annotator=a.annotator,
+        meter=not a.preserve_subdivision,
     )
     result = build(lines(a.input), a.output, rig, recipe, split=a.split, allow=allow)
     print(encode(result))
