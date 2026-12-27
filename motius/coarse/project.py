@@ -36,7 +36,16 @@ from .kinematics import (
     unit,
     vec,
 )
-from .program import EFFECTORS, POLES, Program, positions, sample_track
+from .program import (
+    CORE,
+    CORE_TRACKS,
+    EFFECTORS,
+    POLES,
+    WIDTH,
+    Program,
+    positions,
+    sample_track,
+)
 from .sole import above_plane as _above_plane
 from .sole import settle
 
@@ -363,6 +372,10 @@ def project(
     n = len(curves)
     if local.shape != (n, 73, 3, 3) or (program is not None and n != program.frames):
         raise ValueError("Inconsistent articulated timeline")
+    if curves.shape == (n, CORE):
+        curves = np.pad(curves, ((0, 0), (0, WIDTH - CORE)))
+    elif curves.shape != (n, WIDTH):
+        raise ValueError("Expected core or full executable curves")
     original = local[:, BODY73].astype(np.float64)
     g = to_global(orthogonalize(original))
     root = curves[:, :3].astype(np.float64)
@@ -641,6 +654,14 @@ def project(
         from .hinge import settle_twist
 
         settle_twist(output.local, local, rig)
+        # Even absent-valued poles may carry explicit control tracks.
+        # Only core curves have the unobserved rotations used by balance.
+        if not np.any(curves[:, CORE:]) and (
+            program is None or set(program.tracks).issubset(CORE_TRACKS)
+        ):
+            from .balance import balance
+
+            balance(output, rig)
     return output.check() if strict else output
 
 
