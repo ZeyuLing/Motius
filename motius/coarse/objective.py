@@ -103,8 +103,21 @@ def training_inputs(
 
 
 def losses(
-    pred, prepared, stats, fk, geometry=1.0, derivative=1.0, spin=0.0, acceleration=0.0
+    pred,
+    prepared,
+    stats,
+    fk,
+    geometry=1.0,
+    derivative=1.0,
+    spin=0.0,
+    acceleration=0.0,
+    history=None,
 ):
+    zero_residual = prepared[4]
+    if history is not None:
+        from .replay import history_loss_inputs
+
+        pred, prepared, zero_residual = history_loss_inputs(pred, prepared, history)
     _, _t, _, valid, known, target, full, frames = prepared
     active = valid & ~known
     # End-point regression equals time-weighted velocity matching on the
@@ -127,7 +140,7 @@ def losses(
         tip = masked(distance.index_select(-1, fk.tips).mean(-1), active)
         position = masked(distance.mean(-1), active) + 0.5 * tip
         # At a known prefix boundary use the actual clean frame.
-        delta = (diff * (~known)[..., None, None]).diff(dim=1)
+        delta = (diff * (~zero_residual)[..., None, None]).diff(dim=1)
         speed = masked((delta.square().sum(-1) + 1e-8).sqrt().mean(-1), active[:, 1:])
         main = main + geometry * position + derivative * speed
         if acceleration:
@@ -136,13 +149,13 @@ def losses(
                 (diff2.square().sum(-1) + 1e-8).sqrt().mean(-1), active[:, 2:]
             )
         if spin:
-            finger = (pred[..., BODY_DIM:] - target[..., BODY_DIM:]) * (~known)[
+            finger = (pred[..., BODY_DIM:] - target[..., BODY_DIM:]) * (~zero_residual)[
                 ..., None
             ]
             finger_change = finger.diff(dim=1).abs().mean(-1)
             main = main + 0.08 * spin * masked(
                 finger_change, active[:, 1:] & full[:, None]
             )
-            angular = ((pp - gt) * (~known)[..., None]).diff(dim=1)
+            angular = ((pp - gt) * (~zero_residual)[..., None]).diff(dim=1)
             main = main + spin * masked(angular.abs().mean(-1), active[:, 1:])
     return main, torch.stack([main, pose, hand, position, speed, tip]).detach()

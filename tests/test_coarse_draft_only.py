@@ -149,3 +149,21 @@ def test_native_mixed_and_resume_guards(setup_training, tmp_path):
     torch.save(ref, tmp_path / "mismatch.pt")
     with pytest.raises(ValueError, match="different rigs"):
         run("bad", "--draft-only", reference="mismatch.pt")
+
+
+def test_replay_resume_and_new_configuration_guard(setup_training):
+    run, _, _ = setup_training
+    flags = ("--stream-batch", "1", "--stream-overlap", "4", "--roll-steps", "2")
+    uninterrupted = run("entire", *flags)
+    run("split", *flags, "--stop-at", "2")
+    with pytest.raises(ValueError, match="Changing training data"):
+        run("split", *flags, "--roll-steps", "3", resume=True)
+    out = run("split", *flags, resume=True)
+    for name in ("model", "ema", "teacher"):
+        torch.testing.assert_close(uninterrupted[name], out[name], rtol=0, atol=0)
+    with pytest.raises(ValueError, match="Streaming replay"):
+        run("no_pairs", *flags, "--draft-only")
+    with pytest.raises(ValueError, match="patch-aligned"):
+        run("overlap", *flags, "--stream-overlap", "3")
+    solo = run("draft", "--draft-only", "--roll-steps", "2")
+    assert solo["step"] == 4

@@ -122,6 +122,7 @@ def consistency(
     transfer=1.0,
     envelope=None,
     angular=0.0,
+    roll_steps=0,
 ):
     """One noisy observation update. The reference supplies no wrist or ankle labels."""
     if alignment is None:
@@ -135,9 +136,16 @@ def consistency(
         z = torch.randn(batch, frames, STATE, device=device)
         known = torch.zeros_like(valid)
         t = torch.rand(batch, device=device).square() * 0.8
+        if roll_steps:
+            from .replay import trajectory
+
+            # The frozen reference regularizes the same state seen by the student.
+            live = getattr(model, "module", model)
+            zt, _ = trajectory(live, z, u, valid, t, roll_steps)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=z.is_cuda):
-            start = teacher(z, torch.zeros_like(t), u, valid, known)
-            zt = torch.lerp(z, start, t[:, None, None])
+            if not roll_steps:
+                start = teacher(z, torch.zeros_like(t), u, valid, known)
+                zt = torch.lerp(z, start, t[:, None, None])
             ref = teacher(zt, t, u, valid, known)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=z.is_cuda):
         pred = model(zt, t, u, valid, known)

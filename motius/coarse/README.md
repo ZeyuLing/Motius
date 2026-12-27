@@ -354,3 +354,33 @@ The matching pass runs on the CPU and adds a transfer per chunk on CUDA.
 A phrase can be evicted, and a change in timing can weaken its match.
 This option gives neither a pose lock nor a fixed style for unrelated
 movements. Author critical changes in the tracks themselves.
+
+## Adaptation on generated histories
+
+Use `--roll-steps 4` during adaptation to sample intermediate states along
+the current model's Euler path for text drafts. The frozen reference and
+the trainable prediction see the same noisy state. Only the last prediction
+gets gradients. The default uses a straight chord to the reference model's
+first endpoint. The native objective supervises the program coordinates
+and keeps a soft prior on other degrees of freedom.
+
+For long sequences, add `--stream-batch 32 --stream-overlap 48` to a paired
+or mixed run with a 128-frame training window and at least 32 paired draws.
+This replaces 32 draws inside the existing batch. Draw up to 208 frames from
+one recording. If the crop extends past frame 127, roll the model on its
+first 128 controls, then train the next window starting at frame 80. Short
+examples still supervise all valid frames. For each eligible example, sample
+one of two boundary conditions with equal probability.
+
+* Mark the last 48 generated poses as the clean prefix of the next window.
+* Reuse the first 24 frames of that overlap at the sampled flow time without
+  a clean flag. The rest of the window receives ordinary flow supervision.
+
+Both cases exclude the carried frames from endpoint regression. Derivatives
+cross the seam using the previous generated endpoint, including its error.
+The model can attend to the complete current window of controls. There is no
+access to later windows when denoising its predecessor. This trains a single
+rollover. It does not simulate full sequences during training or distill a
+causal network. Use a pretrained flow and keep the rollout configuration
+fixed across an interrupted run. Training with the native draft bank alone
+allows the first option `--roll-steps` but has no paired history loss.

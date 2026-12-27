@@ -90,6 +90,20 @@ def train(opts):
             raise ValueError(
                 "Paired sampling or alignment is unavailable in draft-only mode"
             )
+    if opts.roll_steps < 0 or not 0 <= opts.stream_batch <= opts.batch:
+        raise ValueError("Invalid rollout schedule")
+    if opts.stream_batch:
+        if opts.draft_only or not opts.roll_steps or not (opts.init or opts.resume):
+            raise ValueError(
+                "Streaming replay requires a pretrained paired flow and rollout steps"
+            )
+        if (
+            not 2 <= opts.stream_overlap < opts.frames
+            or opts.stream_overlap % opts.patch
+        ):
+            raise ValueError("Expected a patch-aligned partial overlap")
+    if opts.roll_steps and not (opts.drafts or opts.stream_batch):
+        raise ValueError("Rollout steps require streaming crops or draft inputs")
     rig = Rig(**manifest["rig"])
     bank = None
     if not opts.draft_only or opts.angular:
@@ -123,6 +137,8 @@ def train(opts):
         # The reference supplies the rig and input statistics. No pair
         # contributes a gradient, even if the angular envelope is calibrated.
         inputs_sha["mode"] = "draft-only-v1"
+    if opts.roll_steps:
+        inputs_sha["replay"] = [opts.roll_steps, opts.stream_batch, opts.stream_overlap]
     val = FrameBank(manifest, device, split="valid") if primary else None
     if (
         opts.angular < 0
@@ -245,17 +261,23 @@ def train(opts):
     )
 
     def paired_loss():
-        batch = bank.sample(opts.batch, opts.frames, views=not opts.one_view)
-        inputs = training_inputs(
-            batch,
-            stats,
-            opts.detail,
-            opts.history,
-            opts.jitter,
-            opts.moving_frames,
-            opts.gravity_dropout,
-            opts.prefix_noise,
-        )
+        history = None
+        if opts.stream_batch:
+            from .replay import streaming_inputs
+
+            inputs, history = streaming_inputs(net, bank, stats, opts)
+        else:
+            batch = bank.sample(opts.batch, opts.frames, views=not opts.one_view)
+            inputs = training_inputs(
+                batch,
+                stats,
+                opts.detail,
+                opts.history,
+                opts.jitter,
+                opts.moving_frames,
+                opts.gravity_dropout,
+                opts.prefix_noise,
+            )
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gpu):
             pred = model(*inputs[:5])
         loss, logged = losses(
@@ -267,6 +289,7 @@ def train(opts):
             opts.derivative,
             opts.spin,
             opts.acceleration,
+            history,
         )
         return loss, logged
 
@@ -286,6 +309,7 @@ def train(opts):
                 opts.transfer,
                 envelope,
                 opts.angular,
+                opts.roll_steps,
             )
             if opts.draft_only:
                 loss = opts.weak * weak
@@ -410,6 +434,19 @@ def cli():
     parser.add_argument("--gravity-dropout", type=float, default=0.0)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--one-view", action="store_true")
+    parser.add_argument(
+        "--roll-steps",
+        type=int,
+        default=0,
+        help="Euler steps for detached online flow states during adaptation",
+    )
+    parser.add_argument(
+        "--stream-batch",
+        type=int,
+        default=0,
+        help="Number of paired draws eligible for generated history",
+    )
+    parser.add_argument("--stream-overlap", type=int, default=48)
     parser.add_argument("--policy")
     parser.add_argument("--mixture", type=float, default=0.0)
     parser.add_argument(
