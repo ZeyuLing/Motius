@@ -12,7 +12,7 @@ from scipy.linalg import solveh_banded
 from scipy.ndimage import distance_transform_edt, gaussian_filter1d
 
 from .balance import _score
-from .continuity import matrix, rotvec
+from .continuity import matrix, orthogonalize, rotvec
 from .hinge import _dynamics
 from .kinematics import (
     BASES,
@@ -249,7 +249,9 @@ def _protect(g, x, b, r, old, ref, hard):
 
 def _correction(r, local, rig, y, hard, opts):
     b = rig.body.astype("d")
-    g = to_global(local[:, BODY73])
+    # Restoring parent frames uses transposes. Remove the symmetric
+    # float32 round-off before repeated world/local compositions.
+    g = to_global(orthogonalize(local[:, BODY73]))
     n = len(r)
     old = fk(g, b, r)
     # Keep the entire hand frame when a digit is at risk of penetration.

@@ -200,3 +200,19 @@ def test_refine_uses_same_authored_stance_and_turn_prior(monkeypatch, tmp_path):
             result["positions"], rig.positions(result["local"], result["root"])
         )
         assert result["positions"].shape == (81, 73, 3)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_reach_world_roundtrip_is_rigid_with_float_motion(side):
+    rig, o = example(side)
+    # The projection result may be stored in float32, including the
+    # spine. A second world-to-local pass must not amplify its noise.
+    local = o.local.astype(np.float32).astype(np.float64)
+    hard = o.support | o.required
+    hard[:, 2:] = True
+    trial, _ = next(
+        reach._correction(o.root, local, rig, o.goals, hard, reach._SOLVES[0])
+    )
+    assert norm(trial - local).max() > 1.0e-4
+    assert np.abs(np.linalg.det(trial) - 1.0).max() < 2.0e-7
+    np.testing.assert_array_equal(trial[:, EXTRA73], local[:, EXTRA73])
