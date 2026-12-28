@@ -146,9 +146,15 @@ def consistency(
     ground=0.0,
     coherence=None,
     coherence_weight=0.0,
+    pairs=None,
+    upper_weight=0.0,
 ):
     """One noisy observation update. The reference supplies no wrist or ankle labels."""
-    if alignment is None:
+    if pairs is not None:
+        if alignment is not None or pairs.bank is not drafts:
+            raise ValueError("Paired edits need the same draft bank without alignment")
+        c, valid = pairs.sample(batch, frames, ground=bool(ground))
+    elif alignment is None:
         c, valid = drafts.batch(batch, frames, ground=bool(ground))
     else:
         c, valid, source = alignment.sample(batch, frames, ground=bool(ground))
@@ -161,6 +167,10 @@ def consistency(
         z = torch.randn(batch, frames, STATE, device=device)
         known = torch.zeros_like(valid)
         t = torch.rand(batch, device=device).square() * 0.8
+        if pairs is not None:
+            from .couple import share
+
+            z, t = share(z, t)
         if roll_steps:
             from .replay import trajectory
 
@@ -222,6 +232,12 @@ def consistency(
         loss = coherence.cost(positions, c, valid)
         total = total + coherence_weight * loss
         details.append(loss)
+    if pairs is not None:
+        from .couple import upper_cost
+
+        cost = upper_cost(positions, world, valid)
+        total = total + upper_weight * cost
+        details.append(cost)
     return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 
 

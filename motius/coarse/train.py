@@ -132,6 +132,21 @@ def train(opts):
         if opts.drafts
         else None
     )
+    coupling = getattr(opts, "couple_upper", None)
+    pairs = None
+    if coupling is not None:
+        from .couple import UpperPairs
+
+        if (
+            not np.isfinite(coupling)
+            or coupling < 0
+            or opts.alignment
+            or opts.draft_batch % 2
+        ):
+            raise ValueError(
+                "Coupled upper-body loss requires two half batches and a finite nonnegative weight"
+            )
+        pairs = UpperPairs(drafts)
     if opts.ground < 0 or not np.isfinite(opts.ground):
         raise ValueError("Invalid ground loss weight")
     if opts.ground and (
@@ -152,6 +167,8 @@ def train(opts):
         )
         if p
     }
+    if pairs is not None:
+        inputs_sha["couple_upper"] = coupling
     if opts.ground:
         inputs_sha["ground"] = opts.ground
     if opts.coherence:
@@ -356,6 +373,8 @@ def train(opts):
                 opts.ground,
                 coherence,
                 opts.coherence,
+                pairs,
+                coupling or 0.0,
             )
             if opts.draft_only:
                 loss = opts.weak * weak
@@ -422,6 +441,8 @@ def train(opts):
             names += ("ground",)
         if opts.coherence:
             names += ("coherence",)
+        if pairs is not None:
+            names += ("upper_pair",)
     with Checkpoints(out, primary and opts.async_save) as checkpoints:
         optimize(
             opts,
@@ -526,6 +547,11 @@ def cli():
         help="Adapt only on authored programs. Keep the paired model as a frozen reference.",
     )
     parser.add_argument("--secondary-drafts")
+    parser.add_argument(
+        "--couple-upper",
+        type=float,
+        help="Match upper-body motion across two alternative draft executions. Zero shares the stochastic path without an edit loss.",
+    )
     parser.add_argument(
         "--alignment", help="coarse.join archive for the primary drafts"
     )

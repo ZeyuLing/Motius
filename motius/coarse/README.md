@@ -399,6 +399,33 @@ causal network. Use a pretrained flow and keep the rollout configuration
 fixed across an interrupted run. Training with the native draft bank alone
 allows the first option `--roll-steps` but has no paired history loss.
 
+### Training on two executions of one program
+
+Use this option when a change to pelvic height or travel modifies the
+stance but leaves the authored upper tracks intact. Prepare two draft
+banks with the same ordered take IDs, frame counts, torso channels,
+yaw-local wrists, elbow tracks, head and hand directions. The loader
+subtracts the pelvis velocity from the wrist velocities before checking
+these tracks. Keep one sampling coordinate system across the pair.
+
+Add the following options to the mixed training command.
+
+```bash
+--drafts local/lower-edit/train.npz --secondary-drafts local/original/train.npz \
+--secondary-fraction 0.5 --draft-batch 24 --couple-upper 0.65
+```
+
+The batch contains 12 pairs. Both executions share the row, crop,
+initial Gaussian draw and flow time. Later integration states are free to
+diverge. The loss compares heading-relative positions, frame differences
+and rotations on body joints 1 through 15 inclusive. It never compares
+world translation, leg motion or digits. The coefficient is a training
+choice. Set it to zero for a common-noise control or omit the option
+for independent draws. This mode requires an even batch and is
+incompatible with `--alignment`. Keep the setting and both banks fixed
+when resuming. Inference uses the ordinary single program. Use the
+explicit upper-body edit for exact preservation.
+
 ## Floor loss for generated programs
 
 For drafts authored against a level floor at world y = 0, set a positive
