@@ -463,7 +463,9 @@ encoder = Encoder(encoder_path, device="cpu")
 clock = TimingPrior.load(folder / "prior.npz").clock(
     encoder_id, encoder.embed, np.load(folder / "proxy.npy", allow_pickle=False)
 )
-recipe = Recipe(writer_id, palms="plant", repair=True, clock=clock, notation="keyframes")
+recipe = Recipe(
+    writer_id, palms="plant", repair=True, clock=clock, notation="keyframes"
+)
 animation, response = recipe.run(caption, write, sampler, steps=8, seed=460)
 ```
 
@@ -515,7 +517,10 @@ for the absolute clock.
 from motius.coarse.native import Recipe
 
 cfg = Recipe(
-    writer_id, notation="fixed", elapsed=120, palms="plant",
+    writer_id,
+    notation="fixed",
+    elapsed=120,
+    palms="plant",
     annotator=event_writer_id,
 )
 take, log = cfg.run(caption, write, sampler, annotate=write_events, seed=73, steps=8)
@@ -574,3 +579,21 @@ accounts for the contribution of the commanded trunk axes and endpoints.
 This leaves deliberate rapid motion available to the refiner. It requires
 paired examples and text drafts, adds no learned inputs at inference, and
 defaults to zero.
+
+### Preserving the arm pose on a different body
+
+For a box or a shaft, call `result, delta = retarget(source, curves, program,
+rig, target, movable=True, world_pins=[pickup, drop])` only when the object
+may translate between authored events. Apply `delta[t]` in metres to the
+object and all its markers exactly once. Rotation and time stay fixed. In a
+fixed scene omit `movable`. Height normalization alone does not correct
+changes of arm reach, shoulder width or leg length.
+
+For a movable carrier the compiler compares entire plays. It first checks
+grips, support and clearance. It may retain a fixed path if this improves
+both the arm and elbow angles. A banded third-difference solve on the
+translation correction proposes a smoother alternative. It must preserve
+arm angles, angular step limits, third differences and the displacement
+budget relative to the incumbent. The checks concern skeletal proxies and
+do not certify character-mesh collision. Use the returned world positions to
+review the unpinned object path before integrating with scene geometry.

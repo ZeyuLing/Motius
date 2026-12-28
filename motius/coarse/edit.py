@@ -298,8 +298,6 @@ def retarget(
     shift = smooth(shift, 1.5)
     new_root = source.root + shift
     y += shift[:, None]
-    c = curves.copy()
-    c[:, :3] = new_root
     world, actor = constraints(program)
     if actor.any():
         raise ValueError("This operation expects world-space handles")
@@ -312,6 +310,7 @@ def retarget(
         if not isinstance(t, (int, np.integer)) or not 0 <= t < n:
             raise ValueError("World pins must be frame indices")
         pinned[t] = True
+    gap = None
     if movable and grip.any():
         indices = np.flatnonzero(grip.any(1))
         d = ((y[:, [39, 12]] - desired[:, :2]) * grip[..., None]).sum(1)
@@ -322,7 +321,6 @@ def retarget(
 
         box = geometry(program)
         tool = shaft(program)
-        gap = None
         if box is not None:
             gap = box.gap
         elif tool is not None:
@@ -352,10 +350,68 @@ def retarget(
                     translation[pinned, 1] = 0.0
                 translation[:, 1] = np.maximum(translation[:, 1], -room)
             translation[pinned] = 0
-        desired[:, :2] += translation[:, None]
-    if min(root_limit, balance_limit) < 0:
+
+    if not (
+        np.isfinite([root_limit, balance_limit]).all()
+        and min(root_limit, balance_limit) >= 0
+    ):
         raise ValueError("Invalid pelvis displacement budget")
-    if balance and (not movable or pinned.any()) and grip.any():
+
+    def solve(delta, fixed=False):
+        return _perform_retarget(
+            source,
+            curves,
+            program,
+            target,
+            world,
+            desired,
+            y,
+            new_root,
+            delta,
+            root_limit,
+            balance_limit,
+            balance and (fixed or not movable or pinned.any()),
+        )
+
+    selected = solve(translation)
+    if gap is not None and np.any(translation):
+        from .path import choose_path, smooth_displacement
+
+        vector = box.center if box is not None else head
+        arc = smooth_displacement(translation, pinned, gap=gap, crate=box is not None)
+        # Keep a single candidate throughout. Switching per frame can cause
+        # discontinuities even if both paths respect every binding.
+        options = [selected, solve(np.zeros_like(translation), fixed=True)]
+        if not np.allclose(arc, translation, rtol=0, atol=1e-8):
+            options.append(solve(arc))
+        selected = choose_path(source, target, vector, gap, options, strict=strict)
+    if strict:
+        selected[0].check()
+    return selected
+
+
+def _perform_retarget(
+    source,
+    curves,
+    program,
+    target,
+    world,
+    goals,
+    y,
+    root,
+    translation,
+    root_limit,
+    balance_limit,
+    balance,
+):
+    n = len(curves)
+    grip = world[:, :2]
+    new_root = root.copy()
+    c = curves.copy()
+    c[:, :3] = new_root
+    desired = goals.copy()
+    desired[:, :2] += translation[:, None]
+    if balance and grip.any():
         importance = (world | source.support).astype(float)
         offset = share_correction(y, desired, importance)
         if any("box" in a for a in program.bindings):
@@ -404,7 +460,7 @@ def retarget(
         program,
         root_limit=root_limit,
         soft=0.0,
-        strict=strict,
+        strict=False,
         prop_offset=translation,
     )
     return result, translation
