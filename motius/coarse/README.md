@@ -783,3 +783,37 @@ interpolation. `contact_error` is the greatest absolute nearest-segment
 gap among the five digits and the cylindrical handle. These are proxies.
 A timed turn alone provides no world-space impact constraint. Use world
 bindings for external fixtures.
+
+### World-space targets during a timed swing
+
+For a transient crossing supply a fixed XYZ point or one point per stroke.
+The midpoint of each pair of turns sets the default contact frame, rounded
+down. Pass `hits` to move those times within their strokes.
+
+```python
+from motius.coarse.impact import strike
+
+result = strike(
+    animation.program, animation.final.local, animation.final.root,
+    animation.rig, "Rhand", turns, targets=[0.0, 2.08, 0.8],
+    yaw=animation.curves[:, 3], guard=0.10, forward=0.61,
+    wrist_slack=0.035, elbow_slack=0.060,
+)
+# Export result.swing.local with animation.final.root.
+print(result.frames, result.intersections, result.errors)
+```
+
+Use a target in the world frame of the refined and retargeted character.
+The example coordinates are specific to a jump. A target must meet the
+finite blade centre line between `guard` and `forward` metres along the
+wrist socket. An unreachable target or an incompatible lock raises
+`ValueError`. The default socket slant is 45 degrees. Compare with
+`swing(..., slant=np.pi / 4)` to use the same handle in both modes.
+
+Only the active arm, wrist and digits may change. The wrist position
+stays fixed at the turns. Set both slack values to zero to preserve the
+elbow and wrist positions throughout. Apply this operation before copying
+any layer that contains the active arm. The returned errors measure
+contact after skeletal forward kinematics. A point intersection does not
+simulate material resistance, impact impulses or continuous collision
+against a solid object.

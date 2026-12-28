@@ -268,33 +268,22 @@ def _check_path(q, root, rig, wrist, unit_axis, grip, forward, tail, envelope):
     )
 
 
-def swing(
+def _prepare(
     program,
     local,
     root,
     rig,
     joint,
     turns,
-    *,
-    axis=0,
-    yaw=None,
-    forward=0.61,
-    tail=0.105,
-    radius=0.015,
-    envelope=0.021,
-    slant=np.pi / 5,
-    budget=np.pi / 5,
+    axis,
+    yaw,
+    forward,
+    tail,
+    radius,
+    envelope,
+    slant,
+    budget,
 ):
-    """Equip an unbound hand with a rigid tool and time its tip reversals.
-
-    Inputs are Vicon73 local rotation matrices, pelvis XYZ, integer turn
-    frames and a heading-relative axis (X, Y or Z). All lengths in metres
-    and angles in radians. The whole clip uses one rigid grip. The caller
-    must opt in before locking a layer containing these fingers or this
-    wrist. A named orientation track or hand binding blocks the operation.
-    The returned copy keeps the pelvis, wrist centres and other joints.
-    Clearance measures skeletal proxies sampled at quarter frames.
-    """
     i, _ = hand(joint)
     if (
         not program.tracks
@@ -342,12 +331,10 @@ def swing(
     grip = fit(rig, joint, radius, slant=slant)
     unit_axis = axis_angle(0, slant)[:, 1]
     arm = grip.offset + forward * unit_axis
-    pos = rig.positions(q, r)[:, i]
-    lo, hi = max(0, t[0] - 22), min(n, t[-1] + 23)
-    a = slice(lo, hi)
-    travel = ((pos[a] - r[a]) * direction[a]).sum(-1)
-    aligned = _rotate(w[a, i], q[a, i], direction[a], travel, arm, t - lo, budget)
-    q[a, i] = tr(w[a, rig.parents[i]]) @ aligned
+    return q, r, t, n, i, w, direction, grip, unit_axis, arm
+
+
+def _finish(q, r, rig, i, unit_axis, grip, forward, tail, envelope):
     q[:, i + 1 : i + 24] = grip.rotations
     result = _check_path(q, r, rig, i, unit_axis, grip, forward, tail, envelope)
     if result.clearance < 0.0:
@@ -357,3 +344,55 @@ def swing(
     if result.contact_error > 1.0e-4:
         raise ValueError("Hand contact was lost")
     return result
+
+
+def swing(
+    program,
+    local,
+    root,
+    rig,
+    joint,
+    turns,
+    *,
+    axis=0,
+    yaw=None,
+    forward=0.61,
+    tail=0.105,
+    radius=0.015,
+    envelope=0.021,
+    slant=np.pi / 5,
+    budget=np.pi / 5,
+):
+    """Equip an unbound hand with a rigid tool and time its tip reversals.
+
+    Inputs are Vicon73 local rotation matrices, pelvis XYZ, integer turn
+    frames and a heading-relative axis (X, Y or Z). All lengths in metres
+    and angles in radians. The whole clip uses one rigid grip. The caller
+    must opt in before locking a layer containing these fingers or this
+    wrist. A named orientation track or hand binding blocks the operation.
+    The returned copy keeps the pelvis, wrist centres and other joints.
+    Clearance measures skeletal proxies sampled at quarter frames.
+    """
+    q, r, t, n, i, w, direction, grip, unit_axis, arm = _prepare(
+        program,
+        local,
+        root,
+        rig,
+        joint,
+        turns,
+        axis,
+        yaw,
+        forward,
+        tail,
+        radius,
+        envelope,
+        slant,
+        budget,
+    )
+    pos = rig.positions(q, r)[:, i]
+    lo, hi = max(0, t[0] - 22), min(n, t[-1] + 23)
+    a = slice(lo, hi)
+    travel = ((pos[a] - r[a]) * direction[a]).sum(-1)
+    aligned = _rotate(w[a, i], q[a, i], direction[a], travel, arm, t - lo, budget)
+    q[a, i] = tr(w[a, rig.parents[i]]) @ aligned
+    return _finish(q, r, rig, i, unit_axis, grip, forward, tail, envelope)
