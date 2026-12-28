@@ -129,7 +129,16 @@ def cli():
         action="store_true",
         help="Retain the world wrist path across the legacy hip conversion",
     )
-    a.add_argument(
+    reach_mode = a.add_mutually_exclusive_group()
+    reach_mode.add_argument(
+        "--reach-all",
+        dest="reach",
+        action="store_const",
+        const="all",
+        default=False,
+        help="Check free wrists and ankle swings across time on core-only tracks",
+    )
+    reach_mode.add_argument(
         "--reach",
         action="store_true",
         help="Correct residual free wrist errors on core-only tracks",

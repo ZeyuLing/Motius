@@ -139,7 +139,10 @@ def test_calibration_fit_roundtrip_and_playback(tmp_path):
         turns.TurnPrior.fit([])
 
 
-def test_refine_uses_same_authored_stance_and_turn_prior(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reach_mode", ["--reach", "--reach-all"])
+def test_refine_uses_same_authored_stance_and_turn_prior(
+    monkeypatch, tmp_path, reach_mode
+):
     import json
     import sys
 
@@ -186,7 +189,7 @@ def test_refine_uses_same_authored_stance_and_turn_prior(monkeypatch, tmp_path):
         "--literal-wrists",
         "--seed",
         "460",
-        "--reach",
+        reach_mode,
         "--stance",
         str(stance),
         "--turn-prior",

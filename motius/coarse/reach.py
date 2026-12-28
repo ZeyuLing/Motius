@@ -148,6 +148,23 @@ def _solve(B, H, s, w, d, C, A, loc, V, F):
     ).reshape(n, k)
 
 
+def _left(phi):
+    """Left Jacobian of the exponential map at a world rotation update."""
+    R = skew(-phi)
+    theta = norm(phi)[..., None, None]
+    safe = np.maximum(theta, 1.0e-5)
+    return (
+        np.eye(3)
+        + R * (0.5 * np.sinc(theta / (2 * np.pi)) ** 2)
+        + (R @ R)
+        * np.where(
+            theta < 1.0e-4,
+            1 / 6 - theta**2 / 120,
+            (safe - np.sin(safe)) / (safe**3),
+        )
+    )
+
+
 def _compute(
     old,
     b,
@@ -176,19 +193,7 @@ def _compute(
     gw = g.copy()
     for _ in range(rounds):
         phi = (d * space).reshape(n, -1, 3)
-        R = skew(-phi)
-        theta = norm(phi)[..., None, None]
-        safe = np.maximum(theta, 1.0e-5)
-        left = (
-            np.eye(3)
-            + R * (0.5 * np.sinc(theta / (2 * np.pi)) ** 2)
-            + (R @ R)
-            * np.where(
-                theta < 1.0e-4,
-                1 / 6 - theta**2 / 120,
-                (safe - np.sin(safe)) / (safe**3),
-            )
-        )
+        left = _left(phi)
         # Left Jacobian of the exponential map for small increments.
         jac = skew(x[:, J + 1] - x[:, J]) @ left
         dx = np.einsum("ij,njbc->nibjc", POS, jac).reshape(n, len(BODY), 3, -1) * space

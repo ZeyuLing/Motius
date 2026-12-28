@@ -369,6 +369,8 @@ def project(
     The result carries a residual for every frame. strict=True rejects violations
     instead of stretching bones or silently moving a prescribed contact.
     """
+    if reach not in (False, True, "all"):
+        raise ValueError("Expected a boolean or 'all' for reach")
     if not 0 <= soft <= 1 or root_limit < 0:
         raise ValueError("Invalid projection parameters")
     n = len(curves)
@@ -695,6 +697,7 @@ def project(
         and not frozen_digits
         and (program is None or all(b.get("palm_support") for b in program.bindings))
     ):
+        anchor = None
         if (
             reach
             and not np.any(curves[:, CORE:])
@@ -702,9 +705,19 @@ def project(
         ):
             from .reach import improve
 
+            if (
+                reach == "all"
+                and len(output.root) >= 6
+                and output.residual.max() > 0.030
+            ):
+                anchor = rig.positions(output.local, output.root)[:, 7].copy()
             improve(output, rig)
         if turn_prior is not None:
             turn_prior.apply(output.local, curves, output.root, rig, program)
+        if anchor is not None:
+            from .trajectory import reduce_excursions
+
+            reduce_excursions(output, rig, anchor)
 
     return output.check() if strict else output
 

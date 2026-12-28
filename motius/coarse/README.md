@@ -699,13 +699,21 @@ The optional switches are independent.
   fixed. The banded solve checks the full skeleton for ground clearance,
   contact, wrist error and motion smoothness before accepting a change.
   It can retain a residual on an unreachable free wrist.
+* `--reach-all` extends `--reach` to swings and large remaining wrist errors.
+  Use `reach="all"` through the Python API. It checks free endpoints above
+  30 mm on bounded intervals after any turn calibration. The root trajectory,
+  prescribed contacts, global end orientations and finger local rotations
+  stay fixed. Changes must preserve clearance and pass the end error, speed,
+  acceleration and jerk checks. Head motion from both reach passes is capped
+  at 60 mm. The result can retain a nonzero free-end residual. Use `--reach`
+  to keep lower-body rotations unchanged by this step.
 * `--turn-prior` estimates the turning amplitude of the head, wrists and
   ankles from the generated pose. It preserves the controlled joint centers,
   authored orientation tracks, bound ends and stance intervals. It can
   change free rotations and the positions of their descendants. The
   amplitude estimate is clip-wide, so apply it after an offline rollout.
 * For an upper-body lock, keyed fingers or rigid props, the respective
-  task solvers take precedence. Both playback switches are off by default.
+  task solvers take precedence. The playback switches are off by default.
 
 For a new dataset, call `TurnPrior.fit(rows)` in `motius.coarse.turns`.
 Each row contains generated body-local rotation matrices `[T,24,3,3]`,
