@@ -673,7 +673,9 @@ def project(
         from .shaft_clearance import geometry as shaft_geometry
 
         tool = shaft_geometry(program, prop_offset)
-        output.local, hits = avoid(rig, output.local, output.root, tool, floor)
+        output.local, hits = avoid(
+            rig, output.local, output.root, tool, floor, neck=not frozen_upper
+        )
         output.surface_hits += hits
         if floor:
             base, head, r, h = tool

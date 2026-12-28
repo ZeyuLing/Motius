@@ -151,8 +151,74 @@ def _swivel(a, b, c, tool, floor):
     return best
 
 
-def avoid(rig, q, root, tool, floor=True):
-    """Only adjust a knee if a capsule intersects. Keep all four sockets fixed."""
+def _neck(rig, q, root, tool, floor):
+    """Clear small shaft/head intersections with a smooth neck swing.
+
+    Rotate the two links below the head together and counter-rotate the
+    head. Its world rotation, the torso and all grasp chains stay fixed.
+    """
+    if tuple(rig.parents[5:9]) != (4, 5, 6, 7):
+        return q
+    x = rig.positions(q, root)
+    world = to_global(q.astype(float), rig.parents)
+    vecs = x[:, 6:8] - x[:, 5:6]
+    direction = x[:, 8] - x[:, 7]
+    base, head, r, h = tool
+
+    def distance(rot, frames):
+        arm = vec(matrix(rot)[..., None, :, :], vecs[frames])
+        top = x[frames, 5] + arm[..., 0, :]
+        end = x[frames, 5] + arm[..., 1, :] + direction[frames]
+        return np.stack(
+            [
+                clearance(x[frames, 4], top, base[frames], head[frames], r, h)
+                - BODY[1][2],
+                clearance(top, end, base[frames], head[frames], r, h) - BODY[2][2],
+            ],
+            axis=-1,
+        )
+
+    theta = np.zeros((len(x), 3))
+    target = 0.0015
+    stencil = 0.0005 * np.eye(3)
+    for _ in range(20):
+        d = distance(theta, slice(None))
+        i, j = np.unravel_index(d.argmin(), d.shape)
+        if d[i, j] >= 0.0001:
+            break
+        g = (
+            distance(theta[i] + stencil, i)[:, j]
+            - distance(theta[i] - stencil, i)[:, j]
+        ) / 0.001
+        scale = g @ g
+        if scale < 1.0e-8:
+            return q
+        # Minimum-norm change for the local linearized gap, spread over
+        # time using a compact smooth kernel, then recheck both capsules.
+        t = np.arange(max(0, i - 14), min(len(x), i + 15))
+        weight = np.maximum(0, 1 - ((t - i) / 15.0) ** 2) ** 5
+        delta = g * ((target - d[i, j]) / scale)
+        theta[t] += weight[:, None] * delta
+        if np.max(norm(theta)) > np.deg2rad(8):
+            return q
+
+    turn = matrix(theta)
+    pose = q.copy()
+    active = norm(theta) > 0
+    # Solve against the actual matrices: long float32 chains may have
+    # accumulated enough roundoff for transpose to bias the final gaze.
+    pose[active, 5] = np.linalg.solve(world[active, 4], turn[active] @ world[active, 5])
+    pose[active, 7] = np.linalg.solve(turn[active] @ world[active, 6], world[active, 7])
+    fresh = rig.positions(pose, root)
+    if floor and (np.minimum(x[:, 6:9, 1], 0.001) - fresh[:, 6:9, 1]).max() > 1.0e-7:
+        return q
+    if np.any(gaps(fresh, tool)[:, 1:3] < 0):
+        return q
+    return pose
+
+
+def avoid(rig, q, root, tool, floor=True, *, neck=True):
+    """Only adjust the affected knees or neck. Keep all four sockets fixed."""
     x = rig.positions(q, root)
     g = gaps(x, tool)
     if not (g < 0).any():
@@ -173,5 +239,7 @@ def avoid(rig, q, root, tool, floor=True):
         out = to_local(world, rig.parents)
         active = abs(theta) > 1.0e-8
         result[active, j : j + 3] = out[active, j : j + 3]
+    if neck and (g[:, 1:3] < -1.0e-5).any():
+        result = _neck(rig, result, root, tool, floor)
     error = gaps(rig.positions(result, root), tool)
     return result, int((error < -0.00001).sum())
