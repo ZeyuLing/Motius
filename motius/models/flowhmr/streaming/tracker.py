@@ -7,6 +7,7 @@ hold the last valid command when visible is false.
 
 from collections import deque
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 
 import cv2
@@ -309,10 +310,16 @@ class _Spatial(_Region):
         if c > 0.72:
             self.held = obs.copy()
             self.maturity += 1
-        if self.template is None:
+        if self.template is None and (c > 0.72 or self.view[::8, ::8].mean() > 24.0):
             self.anchor = f.copy()
             self.template = f.copy()
-        elif c > 0.30 and sim > 0.65 and dis < 0.20 and self.miss < 3:
+        elif (
+            self.template is not None
+            and c > 0.30
+            and sim > 0.65
+            and dis < 0.20
+            and self.miss < 3
+        ):
             m = 0.89 * self.template + 0.11 * f
             self.template = m / np.linalg.norm(m)
         dt = max(1, t - self.last)
@@ -405,6 +412,7 @@ class _Identity(_Spatial):
         # The operator cannot shrink to a distant bystander within a few frames.
         # Clip to the sensor before measuring scale. A detector can extrapolate
         # far beyond a screen border when following a departing person.
+        compact = self.compact
         if self.last_reliable is not None and len(self.sizes) >= 4:
             elapsed = max(0, t - self.last_reliable)
             floor = np.interp(elapsed, [0, 14, 85, 240], [0.55, 0.48, 0.39, 0.20])
@@ -418,7 +426,8 @@ class _Identity(_Spatial):
             )
             side = (hi - lo).max(1)
             keep = side >= low
-            if prior is not None and (self.unseen_for(t) > 6 or self.compact):
+            early = np.zeros(len(idx), dtype=bool)
+            if prior is not None:
                 # Foreshortening changes scale quickly as a person gets down on
                 # the floor. A nearby, overlapping box can still be reliable.
                 inc = np.abs((lo + hi) * 0.5 - prior[:2]) / max(prior[2], 32.0)
@@ -428,13 +437,26 @@ class _Identity(_Spatial):
                 tight &= (z[idx, 4] * z[idx, 5] > 0.74) & (
                     side > 0.265 * np.median(self.sizes)
                 )
+                if self.unseen_for(t) <= 6 and not self.compact:
+                    # When crouching the footprint can change in a few frames.
+                    # Compare to the most recent high-confidence track as well
+                    # as the longer scale history, then verify identity below.
+                    early = (
+                        tight & ~keep & (side >= 0.78 * min(prior[2], self.sizes[-1]))
+                    )
+                    early &= (inc[:, 0] < 0.13) & (inc[:, 1] < 0.16)
+                    tight = early
                 keep |= tight
-                self.compact = bool(np.any(tight & (side <= low * 1.17)))
+                compact = bool(np.any(tight & (side <= low * 1.17)))
             z = z[idx[keep]]
+            early = early[keep]
+        else:
+            early = np.zeros(len(z), dtype=bool)
         conf = z[:, 4] * z[:, 5]
         keep = np.flatnonzero(conf > 0.073)
         keep = keep[np.argsort(conf[keep])[::-1][:88]]
         pool = []
+        rejected = False
         if keep.size:
             wh = z[keep, 2:4] / self.r
             center = z[keep, :2] / self.r + self.lo
@@ -456,6 +478,12 @@ class _Identity(_Spatial):
                 c = float(conf[keep[j]])
                 f = describe(self.view, cx * self.size, wh[j] * self.size)
                 own, alt = self._id(f)
+                # Even the first stranger to enter can occupy a vacated box.
+                # Reject clear appearance contradictions before association.
+                conflict = self.fixed is not None and own < 0.36
+                if conflict or (early[keep[j]] and own < max(0.75, alt + 0.04)):
+                    rejected = True
+                    continue
                 pool.append((keep[j], p, c, f, own, alt, wh[j]))
         # Two adjacent silhouettes can share the same descriptor for many
         # frames. Preserve their relative order until motion separates them.
@@ -511,6 +539,10 @@ class _Identity(_Spatial):
                 self.reacquire = False
             ans = super().select(t, z[idx : idx + 1])
         elif prior is None or self.fixed is None or not self.distractors:
+            if rejected:
+                # Suppressed duplicates of a rejected proposal must not be
+                # allowed back into the spatial selector by a second NMS.
+                z = z[[row[0] for row in pool]]
             ans = super().select(t, z)
         else:
             best = -np.inf
@@ -601,13 +633,21 @@ class _Identity(_Spatial):
             ),
         )
         _, p, _, f, own, alt, _ = chosen
+        self._evidence = (p, own, alt)
         if c > 0.27:
+            self.compact = compact
             self.just_found = self.last_seen is not None and self.unseen_for(t) >= 6
             self.last_seen = t
             if c > 0.76 and (self.last_reliable is None or own >= 0.58):
                 self.sizes.append(float(p[2]))
                 self.last_reliable = t
-        if self.fixed is None and c > 0.25:
+        # The first RGB frame can be nearly black before auto-exposure
+        # converges. Keep the crop, defer registering the appearance.
+        if (
+            self.fixed is None
+            and c > 0.25
+            and (c > 0.72 or self.view[::8, ::8].mean() > 24.0)
+        ):
             self.fixed = f.copy()
         if self.fixed is not None:
             if (
@@ -678,7 +718,8 @@ class StreamingPersonTracker:
     or use a callable detector. The callable receives a 1x3x416x416 float32
     BGR crop in [0, 255] and returns N x (6 or more) predictions with
     center_x, center_y, width, height, objectness and person probability
-    in crop pixels. It is called every third frame or until initialized.
+    in crop pixels. It runs until initialized, then every third frame.
+    A missed detection can trigger two additional same-person checks.
     The returned padded crop may extend beyond the image. Use reset between
     streams. No frame timestamps or lookahead are required.
     """
@@ -709,6 +750,7 @@ class StreamingPersonTracker:
         self._confidence = 0.0
         self._margin = CropMargin()
         self._visible = False
+        self._outage = False
         self._entry = None
         self._pending = None
 
@@ -783,7 +825,13 @@ class StreamingPersonTracker:
             raise ValueError("reset before changing resolution")
         t = self._frame
         m = self._tracker
-        if callable(detections) and t % 3 and m.p is not None:
+        sparse = callable(detections) and t % 3 != 0 and m.p is not None
+        retry = sparse and m.last_seen is not None and m.unseen_for(t) in (4, 5)
+        if retry:
+            # A dropped measurement must not advance the search, optical
+            # flow, association or appearance history a second time.
+            m = deepcopy(m)
+        if sparse and not retry:
             box = m.box(t)
         else:
             if callable(detections):
@@ -805,10 +853,41 @@ class StreamingPersonTracker:
             valid = (
                 np.isfinite(z).all(1) & (z[:, 2:4] > 0).all(1) & (z[:, 4:] >= 0).all(1)
             )
-            self._expand_entry(t, z[valid])
-            box, self._confidence = m.select(t, z[valid])
-        visible = m.visible(t)
-        reacquired = visible and not self._visible and m.just_found
+            if not retry:
+                self._expand_entry(t, z[valid])
+            box, score = m.select(t, z[valid])
+            if retry:
+                accept = False
+                if score >= 0.65 and m.last_seen == t:
+                    p, own, alt = m._evidence
+                    prior = self._tracker.predict(t)
+                    accept = (
+                        own >= max(0.65, alt + 0.06)
+                        and 0.60 < p[2] / prior[2] < 1.55
+                        and np.linalg.norm(p[:2] - prior[:2]) < 0.28 * prior[2]
+                    )
+                if accept:
+                    self._tracker = m
+                    self._confidence = score
+                else:
+                    m = self._tracker
+                    box = m.box(t)
+            else:
+                self._confidence = score
+        # A blank RGB buffer indicates input failure, independent of the last
+        # detection time. Suppress extrapolated commands until a measurement
+        # is available again. Explicit boxes have a separate validity source.
+        outage = self._outage
+        if callable(detections):
+            probe = rgb[::16, ::16]
+            if np.ptp(probe[..., 1]) == 0 and not np.ptp(probe, axis=(0, 1)).any():
+                self._outage = True
+            elif m.last_seen == t:
+                self._outage = False
+        elif m.last_seen == t:
+            self._outage = False
+        visible = m.visible(t) and not self._outage
+        reacquired = visible and not self._visible and (m.just_found or outage)
         box = self._margin.crop(t, box, visible, reacquired)
         self._visible = visible
         self._shape = rgb.shape
