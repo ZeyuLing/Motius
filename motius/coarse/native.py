@@ -22,6 +22,7 @@ from .kinematics import Rig
 from .pack import file_hash
 from .plane import floor_targets
 from .program import CONDITION, condition
+from .stance import StanceMap
 from .tempo import CaptionClock
 
 TEMPLATE = """One inference only. No tools, files, internet, delegation or prose. Return exactly one compact valid JSON animation program, no fences, no comments. JSON decimals need leading zeros. Invent the motion from the caption alone. Produce a useful, attractive coarse full-body performance. Output includes all key poses and phase transitions, not a summary. Only these fields are supported.
@@ -76,6 +77,7 @@ class Recipe:
     annotator: str | None = None
     meter: bool = True
     elapsed: int | None = None
+    stance: StanceMap | None = None
 
     def __post_init__(self):
         template(self.notation, self.elapsed)
@@ -87,6 +89,8 @@ class Recipe:
             or self.notation not in ("keyframes", "fixed")
         ):
             raise ValueError("Use a named event annotator with the keyframe notation")
+        if self.stance is not None and not isinstance(self.stance, StanceMap):
+            raise ValueError("Expected a stance calibration")
         if type(self.meter) is not bool:
             raise ValueError("Expected a boolean meter option")
         if not self.writer.strip() or self.palms not in (None, "plant", "slide"):
@@ -100,6 +104,7 @@ class Recipe:
             "authored": True,
             "hip_drop": 0.08466 if self.notation == "tracks" else 0.0,
             "literal": True,
+            **({"stance": self.stance} if self.stance is not None else {}),
         }
 
     def identity(self, rig):
@@ -123,7 +128,10 @@ class Recipe:
             template=digest(template(self.notation, self.elapsed)),
             **({"notation": self.notation} if self.notation != "tracks" else {}),
             rig=digest(encode(rig.as_dict())),
-            **self.options,
+            **{
+                key: (value.identity() if key == "stance" else value)
+                for key, value in self.options.items()
+            },
         )
 
     def annotation_request(self, caption, response):
@@ -184,7 +192,10 @@ class Recipe:
                 return p, repair_at
 
             def world(prog):
-                return execution(prog, rig, **self.options, level=False)[0]
+                # Freeze the clock before transporting leg extension.
+                opts = self.options
+                opts.pop("stance", None)
+                return execution(prog, rig, **opts, level=False)[0]
 
             return self.clock.schedule(p, caption, world), repair_at
         if self.clock is not None:
@@ -214,6 +225,7 @@ class Recipe:
             "hip_drop",
             "literal",
             "floor",
+            "stance",
         }
         if disallowed:
             raise ValueError("Compiler options belong to the recipe")
@@ -440,6 +452,9 @@ def main():
     p = command("build")
     p.add_argument("--rig", type=Path, required=True)
     p.add_argument(
+        "--stance", type=Path, help="Use a fitted stance map for authored controls"
+    )
+    p.add_argument(
         "--annotator", help="Verify and compile an additional event response per input"
     )
     p.add_argument(
@@ -507,6 +522,7 @@ def main():
         elapsed=a.elapsed,
         annotator=a.annotator,
         meter=not a.preserve_subdivision,
+        stance=StanceMap.load(a.stance) if a.stance else None,
     )
     result = build(lines(a.input), a.output, rig, recipe, split=a.split, allow=allow)
     print(encode(result))

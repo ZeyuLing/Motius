@@ -251,6 +251,7 @@ def execution(
     authored=False,
     hip_drop=0.0,
     literal=False,
+    stance=None,
     floor=True,
     level=None,
 ):
@@ -276,6 +277,13 @@ def execution(
         if authored
         else bind_curves(program)
     )
+    if stance is not None:
+        if not authored:
+            raise ValueError("Stance applies to authored drafts only")
+        from .adapt import constraints
+
+        world, actor = constraints(program)
+        c = stance.apply(c, rig, pinned=(world | actor).any(1))
     normalize = authored if level is None else level
     if normalize:
         staged, inverse = level_for_sampling(c)
@@ -290,6 +298,7 @@ def refine(
     authored=False,
     hip_drop=0.0,
     literal=False,
+    stance=None,
     fingers=None,
     strict=True,
     floor=True,
@@ -305,6 +314,7 @@ def refine(
         authored=authored,
         hip_drop=hip_drop,
         literal=literal,
+        stance=stance,
         floor=floor,
         level=level,
     )

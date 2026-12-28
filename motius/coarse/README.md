@@ -489,6 +489,41 @@ proposals the result can still violate the budget. Audit peak rates with
 the paired performance during inference. It estimates typical dynamics,
 so different plausible takes can still have different durations.
 
+### Optional adjustment for crouched writer drafts
+
+Fit the standing posture correction once on a **training** bank built without
+`--stance`. Use the same prepared motion index and skeleton as the bank.
+
+```bash
+python -m motius.coarse.posture train-clock local/index.json posture.json --limit 1000 --seed 42
+```
+
+The command checks bank hashes, replays each sampled program, rejects held-out
+assets, and verifies the selected shards before reconstructing the reference
+population. It prints the index, bank receipt, selection and output hashes.
+Retain this output with the training log. The two populations share assets for
+coverage. Their timelines need no alignment. Each eligible clip has equal mass.
+
+Build a second bank at a new path with `--stance posture.json` added to the
+original `native build` command. Use the same serialized map at inference.
+
+```python
+from dataclasses import replace
+from motius.coarse.stance import StanceMap
+
+calibrated = replace(recipe, stance=StanceMap.load("posture.json"))
+```
+
+This option changes only pelvis height before leveling and computing the
+83-channel conditioning sequence. It limits lift by the reach of both legs,
+smooths the implied knee angles and freezes frames with explicit bindings
+or detail tracks. Ankle positions, local wrist tracks and authored times
+remain intact. Raising the pelvis also raises unbound wrists in world space.
+Use explicit bindings for hand contact. Review intentional crouches, arm
+tracking, foot slip and posture on independent clips before enabling the
+map for a new writer or motion population. The command does not learn which
+clips should look tired or move with a low stance.
+
 ## Overlap checkpoint writes with training
 
 Pass `--async-save` to `motius.coarse.train` on hosts with sufficient free
