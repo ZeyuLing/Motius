@@ -305,6 +305,8 @@ def refine(
     support=True,
     soft=0.18,
     level=None,
+    reach=False,
+    turn_prior=None,
     **sampling,
 ):
     """The only learned condition is computed from the executable tracks."""
@@ -332,5 +334,7 @@ def refine(
         soft=soft,
         floor=floor,
         frozen_digits=bool(fingers),
+        reach=reach,
+        turn_prior=turn_prior,
     )
     return Animation(program, c, raw, result, sampler.rig)

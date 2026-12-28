@@ -667,3 +667,56 @@ arm angles, angular step limits, third differences and the displacement
 budget relative to the incumbent. The checks concern skeletal proxies and
 do not certify character-mesh collision. Use the returned world positions to
 review the unpinned object path before integrating with scene geometry.
+
+## Unaligned training and optional playback adjustments
+
+For a measured clip and a second performance of the same caption, the two
+timelines can have different lengths and event phases. With a mixed bank of
+measurements and drafts, add `--articulation 0.02` to the training command to
+compare angular motion over lags of 1, 5 and 12 frames. The training keys must
+identify the same source asset on both sides. Use at least 14 frames per crop.
+For the negative control, add `--shuffle-references` with the same seed.
+This changes the matching within each source and keeps the sampling order.
+The loss omits end rotations supplied by the program. With paired leg edits,
+the changed feet of the edited take are excluded. No per-frame pose target
+is generated for a caption-only performance.
+
+Use the following command with a timed program and previously fitted priors.
+
+```bash
+python -m motius.coarse refine program.json output.npz \
+  --authored --literal-wrists --stance posture.json \
+  --checkpoint ema.pt --steps 8 --seed 460 --window 128 --overlap 48 \
+  --reach --turn-prior turns.npz --bvh output.bvh --metrics metrics.json
+```
+
+The optional switches are independent.
+
+* `--stance` applies the training-set height map before sampling. Pass the
+  same map used by the author data compiler.
+* `--reach` adjusts the spine and arm rotations if a free wrist misses its
+  target by more than 21 mm on core tracks. The root and lower body stay
+  fixed. The banded solve checks the full skeleton for ground clearance,
+  contact, wrist error and motion smoothness before accepting a change.
+  It can retain a residual on an unreachable free wrist.
+* `--turn-prior` estimates the turning amplitude of the head, wrists and
+  ankles from the generated pose. It preserves the controlled joint centers,
+  authored orientation tracks, bound ends and stance intervals. It can
+  change free rotations and the positions of their descendants. The
+  amplitude estimate is clip-wide, so apply it after an offline rollout.
+* For an upper-body lock, keyed fingers or rigid props, the respective
+  task solvers take precedence. Both playback switches are off by default.
+
+For a new dataset, call `TurnPrior.fit(rows)` in `motius.coarse.turns`.
+Each row contains generated body-local rotation matrices `[T,24,3,3]`,
+executed authored curves `[T,63]`, reference amplitudes `[3,5]`, and a
+boolean exclusion array `[5]`. Compute amplitudes from the original take
+in its own time with `powers(_anchors(reference_local))`. For the exclusion
+array use `guard_mask(curves, program, positions73)`. The order of the last
+axis is head, right hand, left hand, right foot, left foot. Split by asset
+before fitting and save with `prior.save("turns.npz")`. For packed arrays
+the equivalent command is `python -m motius.coarse.turns training.npz turns.npz`.
+The archive has unique `asset` IDs, frame counts `size`, concatenated
+`body` local rotations in 6D, `curves` with at least the 21 core channels,
+and per-asset `label` and `guard` arrays. The model weights and calibration
+files are separate from the repository.

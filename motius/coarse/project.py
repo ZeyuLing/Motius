@@ -361,6 +361,8 @@ def project(
     guard=True,
     frozen_digits=False,
     prop_offset=None,
+    reach=False,
+    turn_prior=None,
 ):
     """Resolve only executable constraints exactly; leave ordinary trajectory points soft.
 
@@ -681,6 +683,29 @@ def project(
         output.residual = norm(
             rig.positions(output.local, output.root)[:, BODY73[TIPS]] - output.goals
         )
+    # Residual wrist corrections require unobserved elbows. The scene
+    # solvers have their own collision checks. Explicit digits and upper
+    # body tracks take precedence over both optional post-processes.
+    if (reach or turn_prior is not None) and (
+        guard
+        and continuity
+        and floor
+        and 0 < soft < 1
+        and not frozen_upper
+        and not frozen_digits
+        and (program is None or all(b.get("palm_support") for b in program.bindings))
+    ):
+        if (
+            reach
+            and not np.any(curves[:, CORE:])
+            and (program is None or set(program.tracks).issubset(CORE_TRACKS))
+        ):
+            from .reach import improve
+
+            improve(output, rig)
+        if turn_prior is not None:
+            turn_prior.apply(output.local, curves, output.root, rig, program)
+
     return output.check() if strict else output
 
 

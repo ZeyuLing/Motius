@@ -129,6 +129,21 @@ def cli():
         action="store_true",
         help="Retain the world wrist path across the legacy hip conversion",
     )
+    a.add_argument(
+        "--reach",
+        action="store_true",
+        help="Correct residual free wrist errors on core-only tracks",
+    )
+    a.add_argument(
+        "--turn-prior",
+        type=Path,
+        help="Fitted angular amplitude prior for unbound leaf joints",
+    )
+    a.add_argument(
+        "--stance",
+        type=Path,
+        help="Apply a fitted stance map to authored tracks before sampling",
+    )
     a.add_argument("--fingers", type=Path, help="Local named quaternion key tracks")
     a.add_argument(
         "--objects",
@@ -195,8 +210,13 @@ def cli():
             p = scene(p, json.loads(opt.objects.read_text()))
         if opt.action == "refine":
             from .sample import Sampler
+            from .stance import StanceMap
+            from .turns import TurnPrior
 
             fingers = json.loads(opt.fingers.read_text()) if opt.fingers else None
+            stance = StanceMap.load(opt.stance) if opt.stance else None
+
+            prior = TurnPrior.load(opt.turn_prior) if opt.turn_prior else None
             anim = refine(
                 Sampler.load(opt.checkpoint, opt.device),
                 p,
@@ -204,6 +224,9 @@ def cli():
                 hip_drop=opt.hip_drop,
                 literal=opt.literal_wrists,
                 fingers=fingers,
+                reach=opt.reach,
+                turn_prior=prior,
+                stance=stance,
                 seed=opt.seed,
                 mode=opt.mode,
                 steps=opt.steps,
