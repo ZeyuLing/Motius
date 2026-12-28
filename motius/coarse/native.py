@@ -11,7 +11,7 @@ import gzip
 import hashlib
 import json
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +42,10 @@ def template(notation, elapsed=None):
         raise ValueError("Use the fixed notation to set an exact duration")
     if notation == "tracks":
         return TEMPLATE
+    if notation == "timed":
+        from .keyframes import TIMED
+
+        return TIMED
     if notation == "footwork":
         from .keyframes import FOOTWORK
 
@@ -120,7 +124,7 @@ class Recipe:
         if self.annotator is not None and (
             not isinstance(self.annotator, str)
             or not self.annotator.strip()
-            or self.notation not in ("keyframes", "footwork", "fixed")
+            or self.notation not in ("keyframes", "footwork", "timed", "fixed")
         ):
             raise ValueError("Use a named event annotator with the keyframe notation")
         if self.stance is not None and not isinstance(self.stance, StanceMap):
@@ -192,6 +196,11 @@ class Recipe:
         return data, at
 
     def compile(self, response, *, caption=None, rig=None, annotation=None):
+        return self._compile(response, caption=caption, rig=rig, annotation=annotation)[
+            :2
+        ]
+
+    def _compile(self, response, *, caption=None, rig=None, annotation=None):
         data, repair_at = self._decode(response)
         if self.annotator is not None:
             from .events import compile_events
@@ -202,6 +211,11 @@ class Recipe:
             if not isinstance(cue, dict):
                 raise ValueError("Expected an annotation object")
             if cue:
+                if self.notation == "timed" and self.meter and set(cue) == {"pulse"}:
+                    from .pulse_edit import compile_phrase
+
+                    edit = compile_phrase(data, cue, extend=True, palms=self.palms)
+                    return edit.program, repair_at, edit
                 program, _, _ = compile_events(
                     data,
                     cue,
@@ -210,10 +224,10 @@ class Recipe:
                     palms=self.palms,
                     total=self.elapsed,
                 )
-                return program, repair_at
+                return program, repair_at, None
         elif annotation is not None:
             raise ValueError("Unexpected event annotation")
-        if self.notation in ("keyframes", "footwork", "fixed"):
+        if self.notation in ("keyframes", "footwork", "timed", "fixed"):
             from .keyframes import decode
 
             data = decode(data)
@@ -229,7 +243,7 @@ class Recipe:
         if isinstance(self.clock, MotionClock):
             p = compile_program(data, palms=self.palms)
             if any(data.get(k) for k in ("objects", "events", "bindings", "fingers")):
-                return p, repair_at
+                return p, repair_at, None
 
             def world(prog):
                 # Freeze the clock before transporting leg extension.
@@ -237,7 +251,7 @@ class Recipe:
                 opts.pop("stance", None)
                 return execution(prog, rig, **opts, level=False)[0]
 
-            return self.clock.schedule(p, caption, world), repair_at
+            return self.clock.schedule(p, caption, world), repair_at, None
         if self.clock is not None:
             from .adapt import prepare_draft
 
@@ -253,9 +267,9 @@ class Recipe:
 
                 base = compile_program(original, palms=self.palms)
                 revised = compile_program(data)
-                return support_clock(base, revised), repair_at
+                return support_clock(base, revised), repair_at, None
         program = compile_program(data, palms=self.palms)
-        return program, repair_at
+        return program, repair_at, None
 
     def run(self, caption, write, sampler, *, annotate=None, **kwargs):
         """Run the writer in a fresh context and return a replayable response."""
@@ -283,7 +297,7 @@ class Recipe:
                 "annotation_request_sha": digest(prompt),
                 "annotation_response_sha": digest(reply),
             }
-        program, offset = self.compile(
+        program, offset, edit = self._compile(
             response,
             caption=caption,
             rig=sampler.rig,
@@ -292,6 +306,18 @@ class Recipe:
         if self.normalize_minus:
             meta["numeric_minus_at"] = numeric_minus(response)[1]
         animation = refine(sampler, program, **self.options, **kwargs)
+        if edit is not None:
+            from .pulse_edit import confirm
+
+            animation = replace(
+                animation, final=confirm(edit, animation.final, animation.rig)
+            )
+            meta["pulse"] = {
+                "turns": edit.turns.tolist(),
+                "offset": edit.offset,
+                "joint": edit.wrist,
+                "axis": edit.axis,
+            }
         return animation, {
             **meta,
             "writer": self.writer,
@@ -483,7 +509,7 @@ def main():
         p.add_argument("--writer", required=True)
         p.add_argument(
             "--notation",
-            choices=("tracks", "keyframes", "footwork", "fixed"),
+            choices=("tracks", "keyframes", "footwork", "timed", "fixed"),
             default="tracks",
         )
         p.add_argument(

@@ -817,3 +817,49 @@ any layer that contains the active arm. The returned errors measure
 contact after skeletal forward kinematics. A point intersection does not
 simulate material resistance, impact impulses or continuous collision
 against a solid object.
+
+### Change the number of strokes in one arm
+
+Use `Recipe(writer_id, notation="timed", annotator=clock_id)` for a
+keyframe response followed by an independent read of the caption and the
+draft. A single `pulse` annotation refers to keyframe rows. The clock is in
+elapsed frames. One stroke goes from one extreme to the next. A round
+trip counts twice. Check this convention in the annotation before edits.
+An empty annotation follows the ordinary keyframe path.
+
+Given the decoded motion object `draft` and the decoded annotation `cue`,
+make both performances on the same clock, before attaching an object.
+
+```python
+from dataclasses import replace
+from motius.coarse.api import refine
+from motius.coarse.arm_layer import lock_arm
+from motius.coarse.pulse_edit import compile_phrase, confirm
+
+def play(edit):
+    take = refine(sampler, edit.program, **recipe.options, seed=73, steps=8)
+    return replace(take, final=confirm(edit, take.final, take.rig))
+
+before = compile_phrase(draft, cue, extend=True)
+after = compile_phrase(draft, cue, count=5, first=-1, extend=True)
+source = play(before)
+donor = play(after)
+result = lock_arm(after, source, donor)
+result.final.check()
+```
+
+For an existing unbound seven-track program, call `phrase(program, turns)`
+instead. Supply at least four reversal frames, spaced by three or more
+frames. The optional first direction is the sign on the detected local
+axis. With `extend=True`, the compiler can add entry and exit frames.
+It derives both margins from the original clock. Add `edit.offset` to
+original frame numbers. Leave extension off when duration is fixed.
+
+The transfer preserves the root and every source local rotation outside
+the edited clavicle, arm and digits. Read the edited performance from
+`result.final`. The raw sample and input curves still describe the donor.
+Wrist locations are soft because the source torso can put a donor wrist
+outside reach. Timing checks use final forward kinematics. They check
+local reversals and do not detect every possible extra stroke. This
+operation requires a free wrist and matching rigs. Validate blade motion
+and collisions separately after adding a tool.

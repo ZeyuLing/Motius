@@ -24,6 +24,13 @@ hip = world [x,y,z] midpoint between hip joints, standing y about 88, crouch 55-
 LW, RW = wrist [x,y,z] relative to hip in yaw-local space; relaxed about [26,1,9] and [-26,1,9]. Shoulder at [+/-20,52,6] before leaning, arms reach up to 56 each. Account for chest pitch. LA, RA = ankle [x,y,z] in WORLD coordinates. Ankle height 7 on the ground. Legs reach 85 from the two hips. Alternate foot supports and lifted swing keys. Keep the feet moving with the pelvis in travel and turns. Keep each stance point exactly fixed. For any unchanged triple or torso, write the string "=" to repeat the prior value, especially supporting feet. First row must be numeric. Preserve specified counts, sides, energy, order, holds, balance, accents and recovery. Never replace an action by a label. Imagine props if needed.
 Only for a palm supporting weight on the floor, add ["L",firstRow,lastRow] or ["R",firstRow,lastRow] to palms with inclusive zero-based ROW indices and keep that wrist low. Otherwise leave palms empty.
 Caption: """
+# The primary template stays identical when a caller opts out of timing.
+TIMED = TEMPLATE.replace(
+    "Caption: ",
+    """For a timed series of repeated gestures, show one clear preparation before the first stroke and one recovery after the last. Unless the caption fixes the start or end pose, move the working wrist from a relaxed middle position to the first extreme and back toward the middle after the final extreme, visibly along the main stroke axis (roughly 25–35 cm each, at least 6 frames each). Put these outside the specified stroke duration and never count them as strokes. For a large alternating gesture, use the two opposite endpoints and optionally an intermediate passing pose per stroke. Other simultaneous motions and contacts still matter.
+Caption: """,
+)
+
 # Alternate ankle instructions only. Both writers emit exactly the same
 # rows. The complete prompt is fingerprinted before compilation.
 FOOTWORK = TEMPLATE.replace(
