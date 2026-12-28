@@ -112,7 +112,7 @@ def test_checked_clock(change):
         decode(r)
 
 
-def test_bank_preserves_midpoint_and_request(tmp_path):
+def author_rig():
     names = [str(i) for i in range(73)]
     parents = np.arange(-1, 72)
     bones = np.zeros((73, 3), np.float32)
@@ -120,7 +120,11 @@ def test_bank_preserves_midpoint_and_request(tmp_path):
     for j, k in enumerate(BODY73):
         names[k] = BODY[j]
         parents[k] = -1 if not j else BODY73[PARENT[j]]
-    rig = Rig(names, parents, bones)
+    return Rig(names, parents, bones)
+
+
+def test_bank_preserves_midpoint_and_request(tmp_path):
+    rig = author_rig()
     recipe = Recipe("a", notation="keyframes")
     r = {"key": "row", "asset": "a", "split": "train", "caption": "perform"}
     one = next(jobs([r], "a", "train", "keyframes"))
@@ -245,3 +249,29 @@ def test_bounded_training_and_inversion_share_the_pose_clock(tmp_path, monkeypat
     )
     cli()
     assert json.loads(target.read_bytes()) == packet
+
+
+def test_mathematical_minus_is_explicit_and_audited():
+    from dataclasses import replace
+
+    from motius.coarse.native import numeric_minus
+
+    raw = phrase()
+    raw["rows"][0][1] = '前−3"−9\\−42'
+    source = json.dumps(raw, ensure_ascii=False).replace("-", "−")
+    normalized, offsets = numeric_minus(source)
+    assert len(offsets) == source.count("−") - 3 > 1
+    assert all(source[i] == "−" and normalized[i] == "-" for i in offsets)
+    assert json.loads(normalized) == raw
+    base = Recipe("one", notation="keyframes", repair=True)
+    with pytest.raises(json.JSONDecodeError):
+        base.compile(source)
+    enabled = replace(base, normalize_minus=True)
+    out, bracket = enabled.compile(source)
+    assert bracket is None and out.to_dict() == base.compile(normalized)[0].to_dict()
+    assert "numeric_minus" not in base.identity(author_rig())
+    assert enabled.identity(author_rig())["numeric_minus"] == 1
+    assert numeric_minus('[1e−3,"−3"]') == ('[1e-3,"−3"]', [3])
+    for invalid in ["− 1", "−.9", "—1", "−NaN", "−1.", "−−8", "1−1"]:
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(numeric_minus("[" + invalid + "]")[0])

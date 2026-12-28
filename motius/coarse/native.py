@@ -65,6 +65,35 @@ def encode(row):
     )
 
 
+def numeric_minus(source: str):
+    """Return JSON with mathematical minus signs in numeric literals normalized.
+
+    Leave quoted material intact, including escaped quotes. The JSON decoder
+    remains responsible for grammar. Offsets count Unicode code points.
+    """
+    if "−" not in source:
+        return source, []
+    quoted = escaped = False
+    chars = list(source)
+    offsets = []
+    for i, value in enumerate(source):
+        if escaped:
+            escaped = False
+        elif quoted and value == "\\":
+            escaped = True
+        elif value == '"':
+            quoted = not quoted
+        elif (
+            not quoted
+            and value == "−"
+            and i + 1 < len(source)
+            and "0" <= source[i + 1] <= "9"
+        ):
+            chars[i] = "-"
+            offsets.append(i)
+    return "".join(chars), offsets
+
+
 @dataclass(frozen=True)
 class Recipe:
     """The writer id must also identify its sampling settings."""
@@ -78,6 +107,7 @@ class Recipe:
     meter: bool = True
     elapsed: int | None = None
     stance: StanceMap | None = None
+    normalize_minus: bool = False
 
     def __post_init__(self):
         template(self.notation, self.elapsed)
@@ -91,6 +121,8 @@ class Recipe:
             raise ValueError("Use a named event annotator with the keyframe notation")
         if self.stance is not None and not isinstance(self.stance, StanceMap):
             raise ValueError("Expected a stance calibration")
+        if type(self.normalize_minus) is not bool:
+            raise ValueError("Expected a boolean numeric minus option")
         if type(self.meter) is not bool:
             raise ValueError("Expected a boolean meter option")
         if not self.writer.strip() or self.palms not in (None, "plant", "slide"):
@@ -109,6 +141,8 @@ class Recipe:
 
     def identity(self, rig):
         fields = {} if self.elapsed is None else {"elapsed": self.elapsed}
+        if self.normalize_minus:
+            fields["numeric_minus"] = 1
         if self.annotator is not None:
             from .events import TEMPLATE as cues
 
@@ -144,6 +178,8 @@ class Recipe:
         return cue_request(caption, data)
 
     def _decode(self, response):
+        if self.normalize_minus:
+            response, _ = numeric_minus(response)
         data, at = parse_json(response, repair=self.repair)
         if self.notation == "fixed":
             from .fixed import elapsed_rows
@@ -249,6 +285,8 @@ class Recipe:
             rig=sampler.rig,
             annotation=meta.get("annotation"),
         )
+        if self.normalize_minus:
+            meta["numeric_minus_at"] = numeric_minus(response)[1]
         animation = refine(sampler, program, **self.options, **kwargs)
         return animation, {
             **meta,
@@ -390,6 +428,8 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                     repair_at=at,
                     observation_sha=hashlib.sha256(x).hexdigest(),
                 )
+                if recipe.normalize_minus:
+                    record["numeric_minus_at"] = numeric_minus(row["response"])[1]
                 output.write(encode(record) + "\n")
                 seen.add(key)
                 keys.append(key)
@@ -464,6 +504,11 @@ def main():
     )
     p.add_argument("--index", type=Path)
     p.add_argument("--repair-array", action="store_true")
+    p.add_argument(
+        "--normalize-minus",
+        action="store_true",
+        help="Normalize U+2212 outside quoted strings before numeric digits",
+    )
     p.add_argument("--palm-support", choices=("plant", "slide"))
     p.add_argument(
         "--free-clock",
@@ -520,6 +565,7 @@ def main():
         clock=clock,
         notation=a.notation,
         elapsed=a.elapsed,
+        normalize_minus=a.normalize_minus,
         annotator=a.annotator,
         meter=not a.preserve_subdivision,
         stance=StanceMap.load(a.stance) if a.stance else None,

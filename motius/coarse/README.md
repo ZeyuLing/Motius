@@ -262,6 +262,14 @@ animation.save("take.npz")
 record = dict(reply, key=key, asset=asset, split="train", caption=caption)
 ```
 
+For a writer that emits a mathematical minus sign before a digit, set
+`normalize_minus=True` in the recipe and `--normalize-minus` when
+building the bank. This opt-in conversion replaces U+2212 with ASCII
+minus outside quoted strings. Quoted labels, the original response and
+its digest stay unchanged. `numeric_minus_at` records zero-based character
+offsets in the response. The JSON parser still rejects malformed numbers.
+The option has its own recipe identity and is independent of array repair.
+
 For a large offline job, start from a JSONL file with a unique motion key, source
 asset ID, split and caption in every row. Use the same caption selection rule
 as the intended deployment. For each job send **only** the prompt to the writer.
