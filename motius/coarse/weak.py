@@ -148,9 +148,17 @@ def consistency(
     coherence_weight=0.0,
     pairs=None,
     upper_weight=0.0,
+    activity=None,
+    activity_weight=0.0,
 ):
-    """One noisy observation update. The reference supplies no wrist or ankle labels."""
-    if pairs is not None:
+    """Train on draft observations and optional clip statistics, without frame labels."""
+    if activity is not None:
+        if alignment is not None or activity.drafts is not drafts:
+            raise ValueError("Rotation statistics need the same unaligned draft bank")
+        c, valid, patterns, available = activity.sample(
+            batch, frames, ground=bool(ground), pairs=pairs
+        )
+    elif pairs is not None:
         if alignment is not None or pairs.bank is not drafts:
             raise ValueError("Paired edits need the same draft bank without alignment")
         c, valid = pairs.sample(batch, frames, ground=bool(ground))
@@ -238,6 +246,12 @@ def consistency(
         cost = upper_cost(positions, world, valid)
         total = total + upper_weight * cost
         details.append(cost)
+    if activity is not None:
+        loss = activity.cost(
+            world, c, valid, patterns, available, paired=pairs is not None
+        )
+        total = total + activity_weight * loss
+        details.append(loss)
     return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 
 

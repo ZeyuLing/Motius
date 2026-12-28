@@ -54,7 +54,11 @@ class UpperPairs:
         device = bank.x.device
         row = torch.randint(len(bank.sizes), (n,), device=device)
         x, valid, times = bank.at(row, frames, ground=ground)
-        other = bank.other
+        return self.join(x, valid, row, times, ground=ground)
+
+    def join(self, x, valid, row, times, *, ground=False):
+        """Replay the same draft crop in the alternate lower-body execution."""
+        other = self.bank.other
         idx = other.start[row, None] + torch.minimum(times, other.sizes[row, None] - 1)
         y = other.x[idx]
         if ground:

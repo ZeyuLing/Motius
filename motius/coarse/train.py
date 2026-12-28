@@ -147,6 +147,24 @@ def train(opts):
                 "Coupled upper-body loss requires two half batches and a finite nonnegative weight"
             )
         pairs = UpperPairs(drafts)
+    strength = getattr(opts, "articulation", 0.0)
+    shuffle = getattr(opts, "shuffle_references", False)
+    activity = None
+    if strength or shuffle:
+        from .articulation import References
+
+        if (
+            not np.isfinite(strength)
+            or strength <= 0
+            or opts.draft_only
+            or drafts is None
+            or opts.alignment
+            or opts.frames < 14
+        ):
+            raise ValueError(
+                "Articulation requires measured and unaligned draft data, 14 frames, and a positive weight"
+            )
+        activity = References(bank, drafts, shuffle=shuffle)
     if opts.ground < 0 or not np.isfinite(opts.ground):
         raise ValueError("Invalid ground loss weight")
     if opts.ground and (
@@ -169,6 +187,8 @@ def train(opts):
     }
     if pairs is not None:
         inputs_sha["couple_upper"] = coupling
+    if activity is not None:
+        inputs_sha["articulation"] = [strength, shuffle]
     if opts.ground:
         inputs_sha["ground"] = opts.ground
     if opts.coherence:
@@ -375,6 +395,8 @@ def train(opts):
                 opts.coherence,
                 pairs,
                 coupling or 0.0,
+                activity,
+                strength,
             )
             if opts.draft_only:
                 loss = opts.weak * weak
@@ -443,6 +465,8 @@ def train(opts):
             names += ("coherence",)
         if pairs is not None:
             names += ("upper_pair",)
+        if activity is not None:
+            names += ("articulation",)
     with Checkpoints(out, primary and opts.async_save) as checkpoints:
         optimize(
             opts,
@@ -535,6 +559,17 @@ def cli():
         help="Exponent for inverse per-source sampling mass",
     )
     parser.add_argument("--drafts")
+    parser.add_argument(
+        "--articulation",
+        type=float,
+        default=0.0,
+        help="Match rotational activity, without frame correspondence, to a recorded take with the same caption",
+    )
+    parser.add_argument(
+        "--shuffle-references",
+        action="store_true",
+        help="Shuffle matched recordings within each domain for the articulation control",
+    )
     parser.add_argument(
         "--coherence",
         type=float,
