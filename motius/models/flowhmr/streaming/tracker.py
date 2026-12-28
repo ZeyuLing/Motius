@@ -372,12 +372,15 @@ def describe(image, center, wh):
 class _Identity(_Spatial):
     def reset(self):
         super().reset()
+        self.neighbor = None
+        self.recent_pair = None
         self.matches = deque(maxlen=20)
         self.distractors = deque(maxlen=24)
         self.fixed = None
         self.sizes = deque(maxlen=11)
         self.last_seen = None
         self.last_reliable = None
+        self.compact = False
         self.just_found = False
         self.uncertain = 0
         self.released = False
@@ -413,7 +416,21 @@ class _Identity(_Spatial):
                 np.maximum(0, center - 0.5 * wh),
                 np.minimum(self.wh, center + 0.5 * wh),
             )
-            z = z[idx[(hi - lo).max(1) >= low]]
+            side = (hi - lo).max(1)
+            keep = side >= low
+            if prior is not None and (self.unseen_for(t) > 6 or self.compact):
+                # Foreshortening changes scale quickly as a person gets down on
+                # the floor. A nearby, overlapping box can still be reliable.
+                inc = np.abs((lo + hi) * 0.5 - prior[:2]) / max(prior[2], 32.0)
+                tight = (
+                    (inc[:, 0] < 0.18) & (inc[:, 1] < 0.24) & (side > 0.52 * prior[2])
+                )
+                tight &= (z[idx, 4] * z[idx, 5] > 0.74) & (
+                    side > 0.265 * np.median(self.sizes)
+                )
+                keep |= tight
+                self.compact = bool(np.any(tight & (side <= low * 1.17)))
+            z = z[idx[keep]]
         conf = z[:, 4] * z[:, 5]
         keep = np.flatnonzero(conf > 0.073)
         keep = keep[np.argsort(conf[keep])[::-1][:88]]
@@ -440,7 +457,60 @@ class _Identity(_Spatial):
                 f = describe(self.view, cx * self.size, wh[j] * self.size)
                 own, alt = self._id(f)
                 pool.append((keep[j], p, c, f, own, alt, wh[j]))
-        if prior is None or self.fixed is None or not self.distractors:
+        # Two adjacent silhouettes can share the same descriptor for many
+        # frames. Preserve their relative order until motion separates them.
+        leader = None
+        if prior is not None:
+            stable = [i for i in pool if i[2] > 0.49 and i[1][2] > 0.27 * prior[2]]
+            if t < 9 and len(stable) == 2 and self.neighbor is None:
+                lhs, rhs = sorted(stable, key=lambda p: p[1][0])
+                dx = rhs[1][0] - lhs[1][0]
+                side = max(lhs[1][2], rhs[1][2])
+                # A distant bystander can be almost identical in colour. Bind
+                # order only when both boxes plausibly share a depth plane.
+                scale = min(lhs[1][2], rhs[1][2]) / side
+                feet = abs(
+                    (lhs[1][1] + lhs[6][1] * 0.5) - (rhs[1][1] + rhs[6][1] * 0.5)
+                )
+                if (
+                    0.116 * side < dx < 0.88 * side
+                    and scale >= 0.75
+                    and feet <= 0.24 * side
+                    and lhs[3] @ rhs[3] > 0.92
+                ):
+                    mid = 0.5 * (lhs[1][0] + rhs[1][0])
+                    if abs(mid - prior[0]) > 0.12 * dx:
+                        self.neighbor = 1 if prior[0] > mid else -1
+                        self.recent_pair = t
+            if self.neighbor is not None and len(stable) >= 2:
+                a, b = sorted(stable[:2], key=lambda p: p[1][0])
+                item = b if self.neighbor == 1 else a
+                dis = np.linalg.norm(item[1][:2] - prior[:2]) / prior[2]
+                if (
+                    t - self.recent_pair <= 90
+                    and dis < 0.56
+                    and 0.34 < item[1][2] / prior[2] < 2.08
+                    and item[4] > 0.57
+                ):
+                    self.recent_pair = t
+                    leader = item
+        if leader is not None:
+            idx, pos, c, _, own, _, wh = leader
+            if (
+                self.miss >= 2
+                or abs(np.log(pos[2] / prior[2])) > 0.37
+                or np.linalg.norm(pos[:2] - prior[:2]) > 0.23 * prior[2]
+            ):
+                self.p = pos.copy()
+                self.prior = pos.copy()
+                self.v.fill(0.0)
+                self.template = feature(
+                    self.view, *(pos[:2] * self.size), *(wh * self.size)
+                )
+                self.miss = 0
+                self.reacquire = False
+            ans = super().select(t, z[idx : idx + 1])
+        elif prior is None or self.fixed is None or not self.distractors:
             ans = super().select(t, z)
         else:
             best = -np.inf
@@ -571,6 +641,36 @@ class PersonTrack:
     reacquired: bool
 
 
+class CropMargin:
+    """Retain context if a foreshortened actor is redetected below the old scale."""
+
+    def __init__(self):
+        self.history = deque(maxlen=51)
+        self.floor = 0.0
+        self.until = -1
+
+    def crop(self, t, box, visible, reacquired):
+        width = float(box[2] - box[0])
+        # Restrict the correction to an abrupt change at reacquisition. The
+        # search region, identity descriptor and visibility are left intact.
+        if reacquired:
+            sizes = [x for x in self.history if x > 0.0]
+            if len(sizes) >= 17:
+                recent = np.percentile(sizes, 78.0)
+                if 0.32 * recent < width < 0.67 * recent:
+                    self.floor = 0.533 * recent
+                    self.until = t + 480
+        self.history.append(width if visible else 0.0)
+        if self.until < t or (self.floor > 0 and width > 1.61 * self.floor):
+            self.floor = 0.0
+            self.until = -1
+        if not self.floor or width >= self.floor:
+            return box
+        life = min(1.0, max(0.0, (self.until - t) / 45.0))
+        pad = 0.5 * life * min(0.36 * width, self.floor - width)
+        return box + np.array([-pad, -pad, pad, pad], dtype=box.dtype)
+
+
 class StreamingPersonTracker:
     """Track one person from an optional initial xyxy selection.
 
@@ -607,7 +707,63 @@ class StreamingPersonTracker:
         self._frame = 0
         self._shape = None
         self._confidence = 0.0
+        self._margin = CropMargin()
         self._visible = False
+        self._entry = None
+        self._pending = None
+
+    def _expand_entry(self, t, z):
+        m = self._tracker
+        if t == 0 and m.p is not None:
+            margin = np.minimum(m.p[:2], m.wh - m.p[:2])
+            if margin[0] < 0.26 * m.p[2]:
+                self._entry = m.p.copy()
+        seed = self._entry
+        if seed is None or t == 0:
+            return
+        if t > 30 or m.maturity > 3 or m.p[2] > 1.45 * seed[2]:
+            self._entry = None
+            return
+        active = z[:, 4] * z[:, 5]
+        if active.max(initial=0) < 0.78:
+            self._pending = None
+            return
+        j = np.argmax(active)
+        wh = z[j, 2:4] / m.r
+        cen = z[j, :2] / m.r + m.lo
+        lo = np.maximum(0, cen - wh * 0.5)
+        hi = np.minimum(m.wh, cen + wh * 0.5)
+        cen = (lo + hi) * 0.5
+        size = (hi - lo).max()
+        # Require the growing proposal to cover the visible part of the
+        # operator selection in two successive observations.
+        err = np.maximum(0, np.maximum(lo - seed[:2], seed[:2] - hi))
+        inward = np.sign(m.wh[0] / 2 - seed[0]) * (cen[0] - seed[0])
+        prev = self._pending
+        self._pending = None
+        if (
+            not 1.42 * seed[2] < size < 4 * seed[2]
+            or np.linalg.norm(err) > 0.15 * seed[2]
+            or not -0.14 * seed[2] < inward < 0.7 * size
+            or (hi - lo).min() < 0.14 * size
+        ):
+            return
+        self._pending = (cen, size)
+        if (
+            prev is not None
+            and np.linalg.norm(prev[0] - cen) < 0.18 * size
+            and 0.76 < prev[1] / size < 1.32
+        ):
+            last = m.last_seen
+            frame = m.prev
+            m.start(np.r_[cen - size * 0.6, cen + size * 0.6])
+            m.last = t
+            m.prior = m.p.copy()
+            m.flow = 0.0
+            m.edges = False
+            m.last_seen = last
+            m.prev = frame
+            self._entry = None
 
     def step(
         self,
@@ -649,9 +805,11 @@ class StreamingPersonTracker:
             valid = (
                 np.isfinite(z).all(1) & (z[:, 2:4] > 0).all(1) & (z[:, 4:] >= 0).all(1)
             )
+            self._expand_entry(t, z[valid])
             box, self._confidence = m.select(t, z[valid])
         visible = m.visible(t)
         reacquired = visible and not self._visible and m.just_found
+        box = self._margin.crop(t, box, visible, reacquired)
         self._visible = visible
         self._shape = rgb.shape
         self._frame += 1
