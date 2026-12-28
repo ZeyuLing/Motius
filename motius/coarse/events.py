@@ -336,7 +336,9 @@ def compile_events(data, cue, rig, *, meter=True, palms="plant", total=None):
 
     The row sequence and the annotation remain immutable. Pulses use elapsed
     frames between the first and last marked pose. Set meter=False to preserve
-    the original subdivision ratios. Only *inferred* floor props use these
+    the original subdivision ratios and wrist curves. Otherwise alternating
+    unbound wrists can receive a few extra keys around each turn.
+    Only *inferred* floor props use these
     defaults. Supply an explicit object to api.compile_program for world targets.
     """
     if rig is None or not isinstance(data, dict):
@@ -353,6 +355,10 @@ def compile_events(data, cue, rig, *, meter=True, palms="plant", total=None):
         raise ValueError("Two-handed props cannot share a floor palm track")
     data, t = elapsed(data, cue.get("pulse"), meter, total=total)
     p = compile_program(decode(data), palms=palms)
+    if meter and set(cue) == {"pulse"}:
+        from .pulse import meter_turns
+
+        p = meter_turns(p, t[cue["pulse"]["rows"]])
     c, _, _ = execution(p, rig, authored=True, hip_drop=0.0, literal=True)
     info = {}
     if "bar" in cue:

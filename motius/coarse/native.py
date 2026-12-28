@@ -42,6 +42,10 @@ def template(notation, elapsed=None):
         raise ValueError("Use the fixed notation to set an exact duration")
     if notation == "tracks":
         return TEMPLATE
+    if notation == "footwork":
+        from .keyframes import FOOTWORK
+
+        return FOOTWORK
     if notation == "keyframes":
         from .keyframes import TEMPLATE as keyframes_template
 
@@ -116,7 +120,7 @@ class Recipe:
         if self.annotator is not None and (
             not isinstance(self.annotator, str)
             or not self.annotator.strip()
-            or self.notation not in ("keyframes", "fixed")
+            or self.notation not in ("keyframes", "footwork", "fixed")
         ):
             raise ValueError("Use a named event annotator with the keyframe notation")
         if self.stance is not None and not isinstance(self.stance, StanceMap):
@@ -150,7 +154,7 @@ class Recipe:
                 "annotator": self.annotator,
                 "template": digest(cues),
                 "meter": self.meter,
-                "version": 1,
+                "version": 2 if self.meter else 1,
             }
         return dict(
             **fields,
@@ -209,7 +213,7 @@ class Recipe:
                 return program, repair_at
         elif annotation is not None:
             raise ValueError("Unexpected event annotation")
-        if self.notation in ("keyframes", "fixed"):
+        if self.notation in ("keyframes", "footwork", "fixed"):
             from .keyframes import decode
 
             data = decode(data)
@@ -478,7 +482,9 @@ def main():
         p.add_argument("output", type=Path)
         p.add_argument("--writer", required=True)
         p.add_argument(
-            "--notation", choices=("tracks", "keyframes", "fixed"), default="tracks"
+            "--notation",
+            choices=("tracks", "keyframes", "footwork", "fixed"),
+            default="tracks",
         )
         p.add_argument(
             "--elapsed",

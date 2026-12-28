@@ -24,6 +24,12 @@ hip = world [x,y,z] midpoint between hip joints, standing y about 88, crouch 55-
 LW, RW = wrist [x,y,z] relative to hip in yaw-local space; relaxed about [26,1,9] and [-26,1,9]. Shoulder at [+/-20,52,6] before leaning, arms reach up to 56 each. Account for chest pitch. LA, RA = ankle [x,y,z] in WORLD coordinates. Ankle height 7 on the ground. Legs reach 85 from the two hips. Alternate foot supports and lifted swing keys. Keep the feet moving with the pelvis in travel and turns. Keep each stance point exactly fixed. For any unchanged triple or torso, write the string "=" to repeat the prior value, especially supporting feet. First row must be numeric. Preserve specified counts, sides, energy, order, holds, balance, accents and recovery. Never replace an action by a label. Imagine props if needed.
 Only for a palm supporting weight on the floor, add ["L",firstRow,lastRow] or ["R",firstRow,lastRow] to palms with inclusive zero-based ROW indices and keep that wrist low. Otherwise leave palms empty.
 Caption: """
+# Alternate ankle instructions only. Both writers emit exactly the same
+# rows. The complete prompt is fingerprinted before compilation.
+FOOTWORK = TEMPLATE.replace(
+    "Alternate foot supports and lifted swing keys. Keep the feet moving with the pelvis in travel and turns. Keep each stance point exactly fixed.",
+    "A foot is supported by its sole, not by a nail through the ankle. Keep an ankle fixed at the same world point while flat and load-bearing. Where the weight moves, include heel lift, a push from the toes, clear swing and a new landing. A toe pivot carries the ankle UP and a little forward in a short arc. Let the other ankle pass the support as the pelvis travels. A quick run has moments when both feet are off the floor. Use realistic distance: one ordinary step travels about 60-80 cm, running can cover several metres a second. Show purposeful footwork in turns and changes of weight. Preserve real holds and quiet feet when appropriate.",
+)
 
 
 def _pose(cell, size, previous):

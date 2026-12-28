@@ -253,6 +253,16 @@ For online generation, set `write` to a callable accepting a single string and
 returning the unmodified response string in a fresh context. Supply a unique
 writer ID for each model, decoding configuration and context policy.
 
+For a row program with explicit toe pivots, push-off and landing guidance,
+use `Recipe(writer_id, notation="footwork")` or `--notation footwork`.
+This changes the text sent to the writer. The row grammar, units and
+83-channel interface stay the same as `keyframes`. Use the same choice
+for requests, bank compilation and deployment. Replaying a response under a
+different prompt fails the request digest check. The bank receipt includes
+the complete template digest, the clock and any stance calibration.
+A new prompt needs a new distribution check on withheld captions, even
+when both sets of rows can be decoded by the same compiler.
+
 ```python
 from motius.coarse.native import Recipe
 
@@ -610,6 +620,15 @@ use a single pass. An empty JSON object requests no special handling.
   total elapsed frames between the first and last boundary. Subdivisions
   use integer frames. A simultaneous fixed total reallocates time outside
   the pulse. Incompatible event counts and endpoints raise an error.
+  The default meter also checks alternating unbound wrists and adds
+  up to four keys around a turning point. The edited component is the
+  dominant reversing axis in the pelvis heading frame. The requested
+  turn poses stay fixed. Short, ambiguous and geometrically inconsistent
+  gestures can keep the original wrist path. The extra keys are stored
+  in the editable program. Set `meter=False` to keep the original
+  subdivision ratios and disable this adjustment. Measure the executed
+  extremum after refinement when checking time precision. A wrist turn
+  need not coincide with the tip of a held tool.
 * A `box` specifies two grip rows and three side lengths in centimetres.
   A `bar` specifies a length and head radius in centimetres, which hand
   is closer to the head, and the rows bounding the impact. The program
