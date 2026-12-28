@@ -133,7 +133,7 @@ class MotionFlow(nn.Module):
             with torch.no_grad():
                 block.scale_shift[[2, 5]] += 0.2
 
-    def forward(self, z, t, c, valid, known, pooled=None):
+    def forward(self, z, t, c, valid, known, pooled=None, *, reference=None):
         # z [B,T,438], t [B], c [B,T,83], valid and known [B,T].
         batch, frames = valid.shape
         p = self.cfg.patch
@@ -154,8 +154,16 @@ class MotionFlow(nn.Module):
             x = block(x, mod, cos, sin, mask)
         x = self.norm(x)
         body = self.body(x).reshape(batch, frames, BODY_DIM)
-        fingers = (z[..., BODY_DIM:] * valid.unsqueeze(-1)).reshape(batch, n, -1)
+        fingers = (z[..., BODY_DIM:STATE] * valid.unsqueeze(-1)).reshape(batch, n, -1)
         h = self.extra_block(x + self.extra_input(fingers), mod, cos, sin, mask)
-        return torch.cat(
-            (body, self.extra(h).reshape(batch, frames, EXTRA_DIM)), -1
-        ).float()
+        extra = self.extra(h).reshape(batch, frames, EXTRA_DIM)
+        if reference is None:
+            return torch.cat((body, extra), -1).float()
+        # A second local readout can evolve on its own flow path. Neither
+        # readout feeds its inputs back into the body transformer.
+        z_ref = (z[..., STATE:] * valid.unsqueeze(-1)).reshape(batch, n, -1)
+        ref = reference["extra_block"](
+            x + reference["extra_input"](z_ref), mod, cos, sin, mask
+        )
+        base = reference["extra"](ref).reshape(batch, frames, EXTRA_DIM)
+        return torch.cat((body, extra, base), -1).float()

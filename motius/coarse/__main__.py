@@ -99,6 +99,9 @@ def cli():
     a.add_argument("source", type=Path)
     a.add_argument("output", type=Path)
     a.add_argument("--checkpoint", required=True)
+    a.add_argument(
+        "--hand-head", type=Path, help="Optional matching local finger readout"
+    )
     a.add_argument("--device", default="cpu")
     a.add_argument("--steps", type=int, default=8)
     a.add_argument(
@@ -226,8 +229,9 @@ def cli():
             stance = StanceMap.load(opt.stance) if opt.stance else None
 
             prior = TurnPrior.load(opt.turn_prior) if opt.turn_prior else None
+            load_opts = {"hand_head": opt.hand_head} if opt.hand_head else {}
             anim = refine(
-                Sampler.load(opt.checkpoint, opt.device),
+                Sampler.load(opt.checkpoint, opt.device, **load_opts),
                 p,
                 authored=opt.authored,
                 hip_drop=opt.hip_drop,

@@ -8,7 +8,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .flow import STATE, Config, MotionFlow, context, standardize
+from .fingers import FingerFilter
+from .flow import BODY_DIM, STATE, Config, MotionFlow, context, standardize
 from .kinematics import Rig
 from .recurrence import Recurrence
 from .space import change_state, moving
@@ -113,7 +114,11 @@ def solve(
         or mode not in ("joint", "history", "buffered", "cached")
     ):
         raise ValueError("Invalid sampling schedule")
-    if noise.ndim != 3 or noise.shape != (*c.shape[:2], STATE) or not c.shape[1]:
+    if (
+        noise.ndim != 3
+        or noise.shape != (*c.shape[:2], getattr(net, "state_dim", STATE))
+        or not c.shape[1]
+    ):
         raise ValueError("Inconsistent timeline or empty sequence")
     pool = context(c, valid) if pool is None else pool
     n = c.shape[1]
@@ -201,17 +206,41 @@ class Sampler:
     net: MotionFlow
     stats: dict
     rig: Rig
+    fingers: FingerFilter | None = None
+    reference: torch.nn.ModuleDict | None = None
 
     @classmethod
-    def load(cls, path, device="cpu"):
+    def load(cls, path, device="cpu", *, hand_head=None):
         weights = torch.load(path, map_location="cpu", weights_only=True)
         net = MotionFlow(Config(**weights["config"]))
         net.load_state_dict(weights["ema"])
         stats = {k: v.to(device) for k, v in weights["stats"].items()}
-        return cls(net.to(device).eval(), stats, Rig(**weights["rig"]))
+        rig = Rig(**weights["rig"])
+        fingers = reference = None
+        if hand_head is not None:
+            from copy import deepcopy
+
+            from .fingers import PARTS, install
+
+            reference = (
+                deepcopy(torch.nn.ModuleDict({k: getattr(net, k) for k in PARTS}))
+                .to(device)
+                .eval()
+            )
+            fingers = install(hand_head, path, net, rig)
+        return cls(net.to(device).eval(), stats, rig, fingers, reference)
+
+    def generate(self, curves, seed=42, *, recurrence=0.0, **kwargs):
+        return self._predict(
+            curves, seed, recurrence=recurrence, paired=False, **kwargs
+        )[0]
+
+    def generate_pair(self, curves, seed=42, *, recurrence=0.0, **kwargs):
+        """Return the adapted sample and the original contact solver input."""
+        return self._predict(curves, seed, recurrence=recurrence, paired=True, **kwargs)
 
     @torch.no_grad()
-    def generate(self, curves, seed=42, *, recurrence=0.0, **kwargs):
+    def _predict(self, curves, seed, *, recurrence, paired, **kwargs):
         from .program import condition
 
         device = self.stats["cm"].device
@@ -230,17 +259,33 @@ class Sampler:
                 kwargs.get("window", 128), patch=self.net.cfg.patch, strength=recurrence
             )
             z = cache.apply(c[0], z[0])[None]
+        net = self.net
+        if paired and self.reference is not None:
+            from .fingers import PairedReadout
+
+            net = PairedReadout(self.net, self.reference)
+            z = torch.cat((z, z[..., BODY_DIM:]), -1)
         pred = solve(
-            self.net,
+            net,
             c,
             torch.ones_like(c[..., 0], dtype=torch.bool),
             z,
             **kwargs,
         )
-        rotations = change_state(
-            pred * self.stats["std"] + self.stats["mean"], basis, inverse=True
-        )[0]
-        return self.rig.decode(rotations.cpu().numpy(), curves[:, 3])
+
+        def decode(state):
+            rotations = change_state(
+                state * self.stats["std"] + self.stats["mean"], basis, inverse=True
+            )[0]
+            return self.rig.decode(rotations.cpu().numpy(), curves[:, 3])
+
+        q = decode(pred[..., :STATE])
+        ref = q
+        if paired and self.reference is not None:
+            ref = decode(torch.cat((pred[..., :BODY_DIM], pred[..., STATE:]), -1))
+        if self.fingers:
+            q = self.fingers.apply(q)
+        return q, ref
 
     def stream(
         self,
@@ -260,7 +305,15 @@ class Sampler:
         Supply [T,438] noise to compare with the batched buffered solver.
         With recurrence enabled, supply the independent draws before coupling.
         Values in (0,1] correlate only remote, similar control phrases.
+        With a finger readout the next block must supply an additional seven
+        poses for the last frames of the current block, except at end of input.
         """
+        blocks = self._stream(
+            chunks, seed, window, overlap, steps, noise, mode, recurrence
+        )
+        yield from (self.fingers.stream(blocks) if self.fingers else blocks)
+
+    def _stream(self, chunks, seed, window, overlap, steps, noise, mode, recurrence):
         from .program import WIDTH, condition
 
         if steps < 1 or not 0 <= overlap < window or mode not in ("cached", "buffered"):

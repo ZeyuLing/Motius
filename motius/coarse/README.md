@@ -885,3 +885,43 @@ outside reach. Timing checks use final forward kinematics. They check
 local reversals and do not detect every possible extra stroke. This
 operation requires a free wrist and matching rigs. Validate blade motion
 and collisions separately after adding a tool.
+
+### Optional finger readout
+
+```bash
+python -m motius.coarse refine draft.json take.bvh --authored \
+  --checkpoint ema.pt --hand-head finger_arc.pt --steps 8
+```
+
+In Python use `Sampler.load("ema.pt", hand_head="finger_arc.pt")`. The
+adapter declares its base checkpoint SHA-256, joint order and filter
+weights. Loading fails for a different base, rig order or tensor layout.
+Keep both files together. Omit the option for the original sampler.
+
+The adapted branch predicts all 49 extra local rotations. It receives
+the body features in one direction. Its temporal filter operates only
+on the nonterminal finger joints. For a 6D local rotation x and centered
+box averages over 3 and 15 frames, the filter projects
+`x + smooth * (avg3 - x) + boost * (avg3 - avg15)` back to SO(3).
+At the ends of the sequence, only available frames enter an average.
+Streaming retains seven neighboring frames on each side and waits for
+a complete output block before releasing it. Flush the iterator at the
+end of a take.
+
+The high-level `refine` call shares one transformer pass between the
+original and adapted readouts at each denoising step. Both start from the
+same extra-joint noise and follow independent updates. Only the original
+readout enters the body and scene solve. The adapted readout can then
+change the nonterminal finger joints, with the solved wrists held fixed.
+Explicit finger keys, contact intervals and the reach envelope around
+boxes and shafts take priority. The adapter blends back over seven
+frames next to protected intervals. A side retains the original solve if
+the new digits cannot clear the floor.
+
+`Sampler.generate` and `Sampler.stream` return the raw adapted sample.
+For a custom solver use `adapted, reference = sampler.generate_pair(c)`
+on executed and staged curves, with the same sampling options as
+`generate`. Running the full-body projector directly on adapted raw
+samples can move a free wrist or the torso near the floor. Use
+`refine` for preservation of the original body solve. The finger readout
+does not synthesize facial channels.

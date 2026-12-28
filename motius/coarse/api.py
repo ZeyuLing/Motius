@@ -320,10 +320,15 @@ def refine(
         floor=floor,
         level=level,
     )
-    raw = sampler.generate(staged, **sampling)
+    if getattr(sampler, "reference", None) is None:
+        ref = raw = sampler.generate(staged, **sampling)
+    else:
+        raw, ref = sampler.generate_pair(staged, **sampling)
     if inverse is not None:
         raw[:, 0] = inverse @ raw[:, 0]
-    operands = local_keys(raw, sampler.rig, fingers) if fingers else raw
+        if ref is not raw:
+            ref[:, 0] = raw[:, 0]
+    operands = local_keys(ref, sampler.rig, fingers) if fingers else ref
     result = project(
         operands,
         c,
@@ -337,4 +342,10 @@ def refine(
         reach=reach,
         turn_prior=turn_prior,
     )
+    if ref is not raw:
+        from .fingers import apply_unbound
+
+        apply_unbound(
+            result, raw, sampler.fingers.joints, sampler.rig, program, fingers, floor
+        )
     return Animation(program, c, raw, result, sampler.rig)
