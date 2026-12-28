@@ -289,6 +289,24 @@ def _candidate(q, g, x, r, b, hard, use, leg, w):
     return out
 
 
+def _variants(q, trial, hard, leg, use):
+    """Offer a fixed spine when one hand must stay attached.
+
+    The opposite clavicle has the same world parent for both poses. Keeping
+    a whole chain avoids cancellation when storing contacts as float32.
+    """
+    yield trial
+    if leg is None and np.any(hard[:, :2] & use[:, None]):
+        exact = trial.copy()
+        for j in (0, 1):
+            fixed = hard[:, j] & use
+            if fixed.any():
+                chain = BODY73[[1, 2, 3, 4, *range(T[j] - 3, T[j] + 1)]]
+                ind = np.ix_(fixed, chain)
+                exact[ind] = q[ind]
+        yield exact
+
+
 def _quality(q, xyz, y, js):
     local = q[:, BODY73].astype(float)
     step = rotvec(local[1:] @ tr(local[:-1]))
@@ -299,13 +317,17 @@ def _quality(q, xyz, y, js):
 
 def _block(out, rig, seg, use, hard, anchor, leg, limits):
     q = out.local[seg]
-    r = out.root[seg].astype(float)
+    r = out.root[seg]
+    dtype = np.result_type(q, r, rig.offsets)
     js = np.array([0, 1] if leg is None else [leg])
     y = out.goals[seg][:, js].astype(float)
     b = rig.body.astype(float)
     g = to_global(orthogonalize(q[:, BODY73]))
     x = fk(g, b, r)
-    p = rig.positions(q, r)
+    # Accumulate all parent rotations in the world position dtype. Casting
+    # just the root is insufficient: rounding each bone to float32 can
+    # change a contact decision even when the positions are float64.
+    p = rig.positions(q.astype(dtype, copy=False), r)
     before = _quality(q, p, y, js)
     peak = best = before[: len(js)].max()
     # With the hip fixed, a target outside the sphere cannot get closer.
@@ -323,39 +345,65 @@ def _block(out, rig, seg, use, hard, anchor, leg, limits):
             for factor in (
                 (1.0, 0.72, 0.41, 0.21) if leg is None else (1.0, 0.68, 0.35, 0.125)
             ):
-                trial = _candidate(q, g, x, r, b, hard, use, leg, w * safe * factor)
-                pos = rig.positions(trial, r)
-                diff = norm(pos[:, BODY73[T[js]]] - y)
-                if diff.max() >= best - 0.0001:
-                    continue
-                if not np.isfinite(pos).all():
-                    continue
-                if norm(pos[:, 7] - anchor).max() > 0.0600001:
-                    continue
-                if (
-                    leg is not None
-                    and norm(pos[:, BODY73[E[leg]]] - p[:, BODY73[E[leg]]]).max()
-                    > 0.095
-                ):
-                    continue
-                if (np.minimum(0.001, p[..., 1]) - pos[..., 1]).max() > 1.0e-7:
-                    continue
-                if (
-                    norm(pos[:, BODY73[T]] - p[:, BODY73[T]])[hard].max(initial=0)
-                    > 2.0e-7
-                ):
-                    continue
-                if not _safe(q, trial, limits):
-                    continue
-                if not np.all(_quality(trial, pos, y, js) <= before + 1.0e-7):
-                    continue
-                selection = trial, diff
-                best = diff.max()
+                candidate = _candidate(q, g, x, r, b, hard, use, leg, w * safe * factor)
+                for trial in _variants(q, candidate, hard, leg, use):
+                    pos = rig.positions(trial.astype(dtype, copy=False), r)
+                    diff = norm(pos[:, BODY73[T[js]]] - y)
+                    if diff.max() >= best - 0.0001:
+                        continue
+                    if not np.isfinite(pos).all():
+                        continue
+                    if norm(pos[:, 7] - anchor).max() > 0.0600001:
+                        continue
+                    if (
+                        leg is not None
+                        and norm(pos[:, BODY73[E[leg]]] - p[:, BODY73[E[leg]]]).max()
+                        > 0.095
+                    ):
+                        continue
+                    if (np.minimum(0.001, p[..., 1]) - pos[..., 1]).max() > 1.0e-7:
+                        continue
+                    if (
+                        norm(pos[:, BODY73[T]] - p[:, BODY73[T]])[hard].max(initial=0)
+                        > 2.0e-7
+                    ):
+                        continue
+                    if not _safe(q, trial, limits):
+                        continue
+                    if not np.all(_quality(trial, pos, y, js) <= before + 1.0e-7):
+                        continue
+                    selection = trial
+                    best = diff.max()
         if best < 0.018:
             break
     if selection is not None and best < peak - 0.0005:
-        q[:] = selection[0]
-        out.residual[seg][:, js] = selection[1]
+        q[:] = selection
+        # The exported residual corresponds to the published storage dtype.
+        xyz = rig.positions(q, out.root[seg])
+        out.residual[seg] = norm(xyz[:, BODY73[T]] - out.goals[seg])
+
+
+def _intervals(error, mask):
+    """Cut outside a correction when an equal-size halo would split a peak."""
+    n = len(mask)
+    a = 0
+    while a < n:
+        end = min(a + _BLOCK, n)
+        if end < n and mask[end - 1] and mask[end]:
+            # Move left to the nearest inactive gap, or the shallowest
+            # trough on sustained errors. A block still advances by >= half.
+            start = a + _BLOCK // 2
+            edges = np.arange(start, end + 1)
+            frozen = ~mask[edges - 1] & ~mask[edges]
+            if frozen.any():
+                end = int(edges[frozen][-1])
+            else:
+                sl = slice(start - _HALO, min(n, end + _HALO))
+                scores = maximum_filter1d(error[sl], 2 * _HALO)
+                window = scores[_HALO : _HALO + len(edges)]
+                end = int(edges[-1 - np.argmin(window[::-1])])
+        yield a, end
+        a = end
 
 
 def reduce_excursions(out, rig, anchor):
@@ -378,8 +426,7 @@ def reduce_excursions(out, rig, anchor):
             mask &= ~hard[:, leg]
         # Freeze both sides outside the owned interval, including the previous
         # correction if it touched the previous interval's end.
-        for a in range(0, n, _BLOCK):
-            stop = min(a + _BLOCK, n)
+        for a, stop in _intervals(error, mask):
             if error[a:stop].max() <= _TRIGGER:
                 continue
             left = max(0, a - _HALO)
