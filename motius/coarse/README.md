@@ -818,6 +818,28 @@ contact after skeletal forward kinematics. A point intersection does not
 simulate material resistance, impact impulses or continuous collision
 against a solid object.
 
+For an edited performance, run `lock_arm` on unbound body motion first.
+Solve `strike` on the transferred arm. It never edits the support foot or
+opposite hand. If the first wrist trajectory is rejected, the solver
+jointly adjusts the pole angle, arm twists and wrist while maintaining
+each hit on the ray through its target. Geometric budgets and final
+checks apply to both attempts. Infeasible radii report a necessary
+displacement in millimetres. The solver never changes supplied times or
+increases the budget automatically.
+
+`result.swing.clearance` is the original quarter-frame sampled gap in
+metres. `result.separation.lower` is a conservative lower bound over
+whole intervals. `result.separation.sampled` records the smallest gap
+seen by the adaptive check. It assumes linear root translation and
+shortest-arc local rotations after rounding onto SO(3). The bound uses
+the sum of ancestor angular speeds times each downstream bone length.
+Only intervals where that estimate cannot rule out a collision are
+subdivided. Intersections and unresolved intervals raise `ValueError`.
+The proxies include the finite shaft against body capsules, the opposite
+hand, a portion of the gripping forearm and the floor. They also check
+the height of the gripping digits. Skin geometry, body self-collisions
+and a different interpolation in an external player need separate tests.
+
 ### Change the number of strokes in one arm
 
 Use `Recipe(writer_id, notation="timed", annotator=clock_id)` for a
