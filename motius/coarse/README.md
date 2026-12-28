@@ -747,3 +747,39 @@ The archive has unique `asset` IDs, frame counts `size`, concatenated
 `body` local rotations in 6D, `curves` with at least the 21 core channels,
 and per-asset `label` and `guard` arrays. The model weights and calibration
 files are separate from the repository.
+
+### A timed prop in one free hand
+
+An authored wrist path determines the hand centre. A rigid extension of
+that hand can still reverse early or late. For a held tool, name the
+unbound wrist, the turn clock and one axis in the pelvis heading frame.
+The tool socket and envelope are specified by the application.
+
+```python
+from motius.coarse.handheld import swing
+
+# animation is the refined Animation. turns lists the start and the
+# successive reversals, in frames. Pass the clock after all retiming.
+s = swing(
+    animation.program, animation.final.local, animation.final.root,
+    animation.rig, "Rhand", turns, yaw=animation.curves[:, 3],
+    axis=0, forward=0.61, tail=0.105, radius=0.015, envelope=0.021,
+)
+# Export s.local with animation.final.root. Draw from s.butt to s.tip.
+```
+
+The blade or rod stays in the hand for the entire clip. Use this before
+copying or locking a layer that includes the selected wrist or fingers.
+An explicit orientation track or hand binding prevents the operation.
+The solver changes one wrist rotation and closes that hand around the
+cylinder. It preserves the wrist centre, other local channels and all
+turn times. The rotation budget and handle slant are in radians. The
+solver constrains one component of the tool tip at each interior turn.
+It can reject an infeasible angular range, a lost grip or a collision.
+
+`clearance` is the smallest measured distance in metres to skeletal
+capsules and the floor, sampled at quarter frames using local rotation
+interpolation. `contact_error` is the greatest absolute nearest-segment
+gap among the five digits and the cylindrical handle. These are proxies.
+A timed turn alone provides no world-space impact constraint. Use world
+bindings for external fixtures.
