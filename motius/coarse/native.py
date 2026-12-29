@@ -24,6 +24,7 @@ from .plane import floor_targets
 from .program import CONDITION, condition
 from .stance import StanceMap
 from .tempo import CaptionClock
+from .travel import TravelPrompt
 
 TEMPLATE = """One inference only. No tools, files, internet, delegation or prose. Return exactly one compact valid JSON animation program, no fences, no comments. JSON decimals need leading zeros. Invent the motion from the caption alone. Produce a useful, attractive coarse full-body performance. Output includes all key poses and phase transitions, not a summary. Only these fields are supported.
 {"intent":"brief English interpretation","root":[[frame,x,y,z],...],"body":[[frame,yaw,pitch,twist],...],"feet":[leftTrack,rightTrack],"arms":[leftTrack,rightTrack],"scene":null,"frames":N,"focus":frame,"poses":[...],"phases":[[0,"label"],...],"relations":[["Lfoot",start,end],...]}
@@ -57,10 +58,19 @@ def template(notation, elapsed=None):
     raise ValueError("Unknown program notation")
 
 
-def request(caption, notation="tracks", elapsed=None):
+def request(caption, notation="tracks", elapsed=None, *, travel=None):
     if not isinstance(caption, str) or not caption.strip():
         raise ValueError("Expected a nonempty caption")
-    return template(notation, elapsed) + caption
+    prefix = template(notation, elapsed)
+    if travel is not None:
+        if (
+            notation != "keyframes"
+            or not isinstance(travel, TravelPrompt)
+            or not prefix.endswith("Caption: ")
+        ):
+            raise ValueError("Travel estimates require elapsed keyframe notation")
+        prefix = prefix.removesuffix("Caption: ") + travel(caption) + "\nCaption: "
+    return prefix + caption
 
 
 def digest(text):
@@ -116,9 +126,20 @@ class Recipe:
     elapsed: int | None = None
     stance: StanceMap | None = None
     normalize_minus: bool = False
+    travel: TravelPrompt | None = None
+    recover_rows: bool = False
 
     def __post_init__(self):
         template(self.notation, self.elapsed)
+        if self.travel is not None and (
+            self.notation != "keyframes" or not isinstance(self.travel, TravelPrompt)
+        ):
+            raise ValueError("Travel estimates require keyframe notation")
+        if type(self.recover_rows) is not bool or (
+            self.recover_rows
+            and self.notation not in ("keyframes", "footwork", "timed")
+        ):
+            raise ValueError("Row recovery requires elapsed pose rows")
         if self.elapsed is not None and self.clock is not None:
             raise ValueError("An exact duration supersedes duration estimation")
         if self.annotator is not None and (
@@ -149,6 +170,10 @@ class Recipe:
 
     def identity(self, rig):
         fields = {} if self.elapsed is None else {"elapsed": self.elapsed}
+        if self.travel is not None:
+            fields["travel"] = self.travel.identity()
+        if self.recover_rows:
+            fields["recover_rows"] = 1
         if self.normalize_minus:
             fields["numeric_minus"] = 1
         if self.annotator is not None:
@@ -185,15 +210,28 @@ class Recipe:
         data, _ = self._decode(response)
         return cue_request(caption, data)
 
+    def prompt(self, caption):
+        """Construct the exact prompt used for both authoring and bank verification."""
+        return request(caption, self.notation, self.elapsed, travel=self.travel)
+
     def _decode(self, response):
+        data, at, _ = self.parse(response)
+        return data, at
+
+    def parse(self, response):
+        """Parse without execution. Return data, array repair offset and row edits."""
         if self.normalize_minus:
             response, _ = numeric_minus(response)
+        if self.recover_rows:
+            from .row_recovery import recover
+
+            return recover(response, repair_array=self.repair)
         data, at = parse_json(response, repair=self.repair)
         if self.notation == "fixed":
             from .fixed import elapsed_rows
 
             data = elapsed_rows(data, self.elapsed)
-        return data, at
+        return data, at, []
 
     def compile(self, response, *, caption=None, rig=None, annotation=None):
         return self._compile(response, caption=caption, rig=rig, annotation=annotation)[
@@ -285,7 +323,7 @@ class Recipe:
             raise ValueError("Compiler options belong to the recipe")
         if (annotate is None) != (self.annotator is None):
             raise ValueError("Event callback does not match recipe")
-        text = request(caption, self.notation, self.elapsed)
+        text = self.prompt(caption)
         response = write(text)
         meta = {}
         if annotate is not None:
@@ -305,6 +343,8 @@ class Recipe:
         )
         if self.normalize_minus:
             meta["numeric_minus_at"] = numeric_minus(response)[1]
+        if self.recover_rows:
+            meta["row_edits"] = self.parse(response)[2]
         animation = refine(sampler, program, **self.options, **kwargs)
         if edit is not None:
             from .pulse_edit import confirm
@@ -342,7 +382,7 @@ def lines(path):
                 yield row
 
 
-def jobs(rows, writer, split, notation="tracks", elapsed=None):
+def jobs(rows, writer, split, notation="tracks", elapsed=None, *, travel=None):
     seen = set()
     for row in rows:
         key = row["key"]
@@ -351,7 +391,7 @@ def jobs(rows, writer, split, notation="tracks", elapsed=None):
         if row["split"] != split or not row.get("asset"):
             raise ValueError("Wrong source split or missing asset")
         seen.add(key)
-        text = request(row["caption"], notation, elapsed)
+        text = request(row["caption"], notation, elapsed, travel=travel)
         yield {
             "key": key,
             "asset": row["asset"],
@@ -405,13 +445,11 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                     raise ValueError(f"Wrong split or source asset for {key}")
                 if row["writer"] != recipe.writer:
                     raise ValueError(f"Different writer for {key}")
-                if "prompt" in row and row["prompt"] != request(
-                    row["caption"], recipe.notation, recipe.elapsed
-                ):
+                expected = recipe.prompt(row["caption"])
+                if "prompt" in row and row["prompt"] != expected:
                     raise ValueError(f"Unmatched prompt for {key}")
                 if (
-                    digest(request(row["caption"], recipe.notation, recipe.elapsed))
-                    != row["request_sha"]
+                    digest(expected) != row["request_sha"]
                     or digest(row["response"]) != row["response_sha"]
                 ):
                     raise ValueError(f"Request or response changed for {key}")
@@ -460,12 +498,14 @@ def build(records, destination, rig, recipe, *, split="train", allow=None):
                 )
                 if recipe.normalize_minus:
                     record["numeric_minus_at"] = numeric_minus(row["response"])[1]
+                if recipe.recover_rows:
+                    record["row_edits"] = recipe.parse(row["response"])[2]
                 output.write(encode(record) + "\n")
                 seen.add(key)
                 keys.append(key)
                 sizes.append(len(x))
                 knots.append(p.key_count)
-                fixes += int(at is not None)
+                fixes += int(at is not None or bool(record.get("row_edits")))
         if not keys:
             raise ValueError("Empty author bank")
         values = np.memmap(
@@ -518,6 +558,20 @@ def main():
             help="Exact duration in frames for --notation fixed. A duration of 120 yields 121 samples, including both endpoints.",
         )
         p.add_argument("--split", default="train", choices=("train", "valid", "test"))
+        p.add_argument(
+            "--text-encoder",
+            type=Path,
+            help="Frozen local encoder for travel or timing",
+        )
+        p.add_argument(
+            "--encoder-id", help="Encoder, preprocessing and numeric precision"
+        )
+        p.add_argument("--text-device", default="cpu", choices=("cpu", "cuda"))
+        p.add_argument(
+            "--travel-prior",
+            type=Path,
+            help="Estimated foot displacement for the writer",
+        )
         return p
 
     command("requests")
@@ -548,13 +602,33 @@ def main():
         help="Use prior.npz and proxy.npy only for untimed input",
     )
     p.add_argument(
-        "--text-encoder",
-        type=Path,
-        help="Local frozen embedding model for --free-clock",
+        "--recover-rows",
+        action="store_true",
+        help="Recover limited repeated cells and simple numeral words. Log all edits.",
     )
-    p.add_argument("--encoder-id", help="Identity of the encoder and preprocessing")
-    p.add_argument("--text-device", default="cpu", choices=("cpu", "cuda"))
     a = parser.parse_args()
+    clock = travel = None
+    clock_path = getattr(a, "free_clock", None)
+    if clock_path or a.travel_prior or a.text_encoder or a.encoder_id:
+        if not ((clock_path or a.travel_prior) and a.text_encoder and a.encoder_id):
+            parser.error(
+                "Supply --text-encoder and --encoder-id with --travel-prior or --free-clock"
+            )
+        if a.travel_prior and a.notation != "keyframes":
+            parser.error("Use --notation keyframes with --travel-prior")
+        from .language import Encoder
+
+        encoder = Encoder(a.text_encoder, a.text_device)
+        if a.travel_prior:
+            from .travel import TravelPrior
+
+            travel = TravelPrior.load(a.travel_prior).bind(a.encoder_id, encoder.embed)
+        if clock_path:
+            from .timing import TimingPrior
+
+            prior = TimingPrior.load(clock_path / "prior.npz")
+            proxy = np.load(clock_path / "proxy.npy", allow_pickle=False)
+            clock = prior.clock(a.encoder_id, encoder.embed, proxy)
     if a.action == "requests":
         a.output.parent.mkdir(parents=True, exist_ok=True)
         if a.output.exists():
@@ -562,7 +636,14 @@ def main():
         with tempfile.TemporaryDirectory(dir=a.output.parent) as root:
             tmp = Path(root) / "requests"
             with tmp.open("x", encoding="utf-8") as f:
-                for r in jobs(lines(a.input), a.writer, a.split, a.notation, a.elapsed):
+                for r in jobs(
+                    lines(a.input),
+                    a.writer,
+                    a.split,
+                    a.notation,
+                    a.elapsed,
+                    travel=travel,
+                ):
                     f.write(encode(r) + "\n")
             tmp.rename(a.output)
         return
@@ -576,20 +657,6 @@ def main():
             for c in s["clips"]
             if c["split"] == a.split and not c["skip"]
         }
-    clock = None
-    config = (a.free_clock, a.text_encoder, a.encoder_id)
-    if any(x is not None for x in config):
-        if not all(config):
-            parser.error(
-                "Supply --free-clock, --text-encoder and --encoder-id together"
-            )
-        from .language import Encoder
-        from .timing import TimingPrior
-
-        prior = TimingPrior.load(a.free_clock / "prior.npz")
-        proxy = np.load(a.free_clock / "proxy.npy", allow_pickle=False)
-        encoder = Encoder(a.text_encoder, a.text_device)
-        clock = prior.clock(a.encoder_id, encoder.embed, proxy)
     recipe = Recipe(
         a.writer,
         a.palm_support,
@@ -598,6 +665,8 @@ def main():
         notation=a.notation,
         elapsed=a.elapsed,
         normalize_minus=a.normalize_minus,
+        travel=travel,
+        recover_rows=a.recover_rows,
         annotator=a.annotator,
         meter=not a.preserve_subdivision,
         stance=StanceMap.load(a.stance) if a.stance else None,

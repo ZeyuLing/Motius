@@ -1056,3 +1056,62 @@ shortest arc. The box track must have the same time samples as the motion.
 Resample both together if their rates differ. Euler-channel interpolation
 can follow a different path. If a contact should follow a rotating socket
 exactly, the linear world goal is only its chord.
+
+### Estimate travel before writing a program
+
+`motius.coarse.travel` estimates horizontal ankle excursion, support changes,
+turning and related statistics from the words in a caption. It inserts a
+rough range or a suggestion about foot placement into the writer's request.
+The prompt says to follow the caption in case of disagreement. A suggestion
+is not a constraint on execution. The network still receives 83 condition
+channels. The writer receives no paired clip, rig, asset identifier or
+measured duration.
+
+Measure full 30 Hz training clips with `travel.measure(curves)` before
+cropping or augmenting them. The input is the executed 21- or 63-channel
+track in metres and radians. Horizontal excursion is the greater of the
+two ankles' maximum horizontal displacements from their respective initial
+locations. Fit once on training assets. Keep a disjoint training subset
+for calibration and separate validation and test assets for evaluation.
+
+```python
+from motius.coarse.travel import TravelPrior
+from motius.coarse.native import Recipe
+
+# batches yields (captions, frozen_embeddings, integer_indices_into_targets).
+# targets is [N, len(travel.FIELDS)]. calibration is a boolean vector of length N.
+prior = TravelPrior.fit(targets, assets, calibration, batches)
+prior.save("travel.npz")
+travel = prior.bind(encoder_id, encoder.embed)
+recipe = Recipe(writer_id, notation="keyframes", travel=travel)
+prompt = recipe.prompt(caption)
+```
+
+To reproduce a bank, keep the writer and decoding settings, prompt version,
+encoder weights, tokenization, precision, prior and compiler options fixed.
+For exact replay a caption keyed lookup can implement the same batch
+embedding interface. Use `--notation keyframes --travel-prior travel.npz
+--text-encoder ENCODER_PATH --encoder-id ENCODER_ID` on both `native
+requests` and `native build`. The builder recomputes the prompt before
+verifying the logged request and reply hashes. An optional free clock
+uses the same text encoder. The two priors have separate weights.
+
+### Recover malformed pose rows explicitly
+
+By default a malformed row fails compilation. To inspect an elapsed-frame
+response with the recovery convention, pass `recover_rows=True` to
+`Recipe` or `--recover-rows` to `native build`. Call
+`data, array_offset, edits = recipe.parse(response)` before execution to
+review the edits. The bank records them under `row_edits` without changing
+the logged reply. Recovery can convert individual unquoted English
+integer words in pose vectors, remove an empty ninth column and insert a
+repeat when the column widths determine a unique reconstruction. A trailing
+repeat after four literal vectors can extend over both ankles. This last
+convention assumes that both feet stay where they were at the preceding
+key. It can change the intended action. Keep first-pass and recovered
+success rates separate.
+
+Clock values, contact spans, object tracks and labels do not participate
+in this repair. A request for a missing closing bracket uses the separate
+`--repair-array` option. Decoding checks only the program grammar. Check
+reach, support, stance and the solved output before accepting a motion.
