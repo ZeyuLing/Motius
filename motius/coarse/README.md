@@ -1220,3 +1220,39 @@ for both a flat array and the output. The final training bank is resident
 on each worker. For one million frames the two float32 arrays require
 180 MB per worker, excluding indices. A full-width bank with ground
 information requires 348 MB for the same frame count.
+
+### Contacts between original frames
+
+Use this step after solving contacts and before exporting for slow motion.
+It does not change a stored 30 Hz pose or ask the network for new samples.
+
+```python
+from motius.coarse.playback import bake, parts
+clip = bake(animation, subdivisions=8)
+clip.check(support=True)
+clip.save("contact-240.bvh")
+for block in parts(animation, subdivisions=4, intervals=128):
+    consume(block.times, block.local, block.root)
+```
+
+Each source interval becomes an integer number of equal steps. Times
+are in units of 30 Hz frames. There is one copy of each boundary, including
+the last. Local rotations use shortest-arc interpolation. Only a shared
+stance or the interior of one explicit binding activates contact correction.
+Two separate events on adjacent frames do not create a hold. For a moving
+socket the carrier translates and rotates before its local point is applied.
+The solved translation offsets at the two endpoints are interpolated.
+The solver uses damped root displacement, two-bone IK and a floor correction
+that vanishes at each original frame. Use `floor=False` for motion away
+from the Y=0 ground plane. The correction uses Vicon73 joint centres,
+so it cannot certify skinned surfaces or all collisions.
+
+The default `strict=True` checks the original solution and the sampled
+authored marker positions (1 mm) and orientations (0.1 degrees). An
+unreachable attachment raises an error. Inspect `errors()` with
+`strict=False` for diagnostics. Use `check(support=True)` to include
+automatically inferred feet. These checks apply at the emitted samples.
+For interval bounds on BVH playback with linear root interpolation and
+local SLERP, use `swept.Motion` on the result and evaluate moving
+references at the same clock. An engine using Euler angle interpolation
+may produce another trajectory.

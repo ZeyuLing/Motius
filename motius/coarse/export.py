@@ -10,8 +10,15 @@ from scipy.spatial.transform import Rotation
 from .kinematics import FPS
 
 
-def bvh(path, rig, local, root):
+def bvh(path, rig, local, root, *, fps=FPS):
     """Preserve all 73 named channels, including the labelled end joints."""
+    if (
+        isinstance(fps, (bool, np.bool_))
+        or not isinstance(fps, (int, float, np.integer, np.floating))
+        or not np.isfinite(fps)
+        or fps <= 0
+    ):
+        raise ValueError("Expected a positive sample rate")
     order, lines = [], ["HIERARCHY"]
     children = [[] for _ in rig.names]
     for i, parent in enumerate(rig.parents):
@@ -51,7 +58,7 @@ def bvh(path, rig, local, root):
     n = len(local)
     if local.shape != (n, len(order), 3, 3) or root.shape != (n, 3) or not n:
         raise ValueError("Mismatch between animation and skeleton")
-    lines.extend(["MOTION", f"Frames: {n}", f"Frame Time: {1 / FPS:.12f}"])
+    lines.extend(["MOTION", f"Frames: {n}", f"Frame Time: {1 / fps:.12f}"])
     with warnings.catch_warnings():
         # At a pole, one Euler representative is picked. The matrix is unchanged.
         warnings.filterwarnings(
