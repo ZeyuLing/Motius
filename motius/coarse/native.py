@@ -173,7 +173,7 @@ class Recipe:
         if self.travel is not None:
             fields["travel"] = self.travel.identity()
         if self.recover_rows:
-            fields["recover_rows"] = 2
+            fields["recover_rows"] = 3
         if self.normalize_minus:
             fields["numeric_minus"] = 1
         if self.annotator is not None:

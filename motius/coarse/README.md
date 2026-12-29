@@ -1117,8 +1117,12 @@ The row must provide one ankle vector and two adjacent repeats. The next
 row must explicitly repeat that same side and provide a vector for the
 moving foot. The repair removes the duplicate sign, records the column
 and the confirming row, and keeps every number. It rejects an ambiguous
-pair or an extra field at the end of the clip. The recipe records
-`recover_rows=2` so that receipts distinguish the grammar versions.
+pair or an extra field at the end of the clip. The third revision also
+accepts ASCII letter case variants of single English integer words in
+numeric pose cells. For example, bare `Fifty` and `fifty` both mean 50.
+The edit record retains the spelling and character offset. Quoted text
+stays unchanged. The recipe records `recover_rows=3` to distinguish
+this grammar from earlier versions.
 
 Clock values, contact spans, object tracks and labels do not participate
 in this repair. A request for a missing closing bracket uses the separate

@@ -62,18 +62,18 @@ _WORDS = {
 
 
 def _literals(text, error):
-    """Normalize isolated English numerals only inside the numeric pose vectors."""
+    """Match isolated English numerals in pose vectors, ignoring ASCII letter case."""
     marker = "__coarse_integer__"
     holes = []
 
     def flag(match):
         word = match[0]
-        if word not in _WORDS:
+        if word.lower() not in _WORDS:
             return word
         holes.append((word, match.start()))
         return json.dumps({marker: len(holes) - 1})
 
-    masked = re.sub(r'"(?:[^"\\]|\\.)*"|(?<!\w)[a-z]+(?=\s*[,\]])', flag, text)
+    masked = re.sub(r'"(?:[^"\\]|\\.)*"|(?<!\w)[A-Za-z]+(?=\s*[,\]])', flag, text)
     if not holes or holes[0][1] != error.pos:
         raise error
     parsed = json.loads(masked)
@@ -97,7 +97,7 @@ def _literals(text, error):
                     and len(entries) < len(holes)
                 ):
                     word, pos = holes[len(entries)]
-                    v[i] = _WORDS[word]
+                    v[i] = _WORDS[word.lower()]
                     entries.append(
                         {
                             "action": "integer",
