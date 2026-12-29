@@ -1115,3 +1115,46 @@ Clock values, contact spans, object tracks and labels do not participate
 in this repair. A request for a missing closing bracket uses the separate
 `--repair-array` option. Decoding checks only the program grammar. Check
 reach, support, stance and the solved output before accepting a motion.
+
+## Refining a hand support edit
+
+Use `motius.coarse.ledge` on a 30 Hz Vicon73 take after posing the
+hands and feet. Each true entry in `support[T,4]` protects an existing
+world transform at that frame. The columns are left wrist, right
+wrist, left ankle and right ankle. The contact log is an editing input.
+The flow still receives only the compiled coarse curves.
+
+```python
+from motius.coarse.ledge import Platform, polish
+
+top = Platform(origin, rotation, near=-0.025, far=0.25,
+               width=1.8, height=origin[1])
+result = polish(rig, posed_local, posed_root, top, support,
+                reference=(original_local, original_root),
+                guide=(guide_local, guide_root), offsets=marker_offsets)
+if result.clear and (result.drift.upper <= marker_tolerances).all():
+    local, root = result.local, result.root
+```
+
+Lengths are in metres. The frame origin lies on the top surface.
+Rotation columns give the width, vertical and depth directions. The top
+spans the specified depth range and half the width to each side. Supply
+marker offsets of shape `[4,3]` in the joint frames. Use zero offset to
+check a joint centre. The drift bound covers departure from **linear
+interpolation of the seed marker positions** on uninterrupted contacts.
+Check the original marker placement separately. A sliding input can
+still slide.
+
+The solver adjusts the torso and limbs together. It preserves local
+finger articulation and restores the arm endpoints analytically. It
+raises `ValueError` for unreachable or singular endpoint corrections.
+The default uses 86 iterations with extra costs at release. With
+`release=False` it uses 70 iterations and relaxes angular regularization.
+For a different body shape supply a calibrated radius per joint.
+
+Check `body`, `floor`, `platform` and `drift` before using the returned
+proposal. The bounds apply to the swept proxies described above under
+local shortest-arc interpolation. A negative lower bound can also mean
+the test was inconclusive. Recheck the exported motion after any change
+of frame rate, interpolation or quantization. Exact wrist knots alone
+do not guarantee subframe contact or mesh clearance.
