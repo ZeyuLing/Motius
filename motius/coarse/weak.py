@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from .api import execution
-from .flow import BODY_DIM, STATE, standardize
+from .compact import LAYOUT, rows
+from .flow import BODY_DIM, OPTIONAL, STATE, standardize
 from .objective import masked, project6
 from .pack import file_hash
 from .plane import floor_targets
@@ -61,8 +62,21 @@ class DraftBank:
         with np.load(path, allow_pickle=False) as z:
             if "split" in z and z["split"].item() != "train":
                 raise ValueError("Draft supervision must come from the train split")
-            sizes, x, keys = z["sizes"], z["observations"], z["keys"]
+            compact = "shared" in z
+            sizes, keys = z["sizes"], z["keys"]
             targets = z.get("ground", None)
+            if compact:
+                x = z["shared"]
+                if (
+                    "observations" in z
+                    or str(z.get("layout")) != LAYOUT
+                    or "split" not in z
+                    or targets is None
+                    or x.dtype != np.float32
+                ):
+                    raise ValueError("Invalid compact draft archive")
+            else:
+                x = z["observations"]
         self.ground = None
         if targets is not None:
             if (
@@ -73,7 +87,11 @@ class DraftBank:
                 raise ValueError("Invalid ground target")
             self.ground = torch.as_tensor(targets, dtype=torch.float32, device=device)
         if (
-            x.shape != (sizes.sum(), CONDITION)
+            sizes.ndim != 1
+            or not len(sizes)
+            or sizes.dtype.kind not in "iu"
+            or keys.shape != sizes.shape
+            or x.shape != (sizes.sum(), OPTIONAL if compact else CONDITION)
             or not np.isfinite(x).all()
             or sizes.min() < 3
             or len(set(keys)) != len(sizes)
@@ -118,7 +136,7 @@ class DraftBank:
         times = start + torch.arange(frames, device=device)
         valid = times < sizes
         idx = self.start[row, None] + torch.minimum(times, sizes - 1)
-        x = self.x[idx]
+        x = rows(self.x, idx)
         if ground:
             if self.ground is None:
                 raise ValueError("Rebuild the draft bank with ground targets")

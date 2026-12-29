@@ -1192,3 +1192,27 @@ between rotation matrices. Extra joints contribute only on labelled
 clips. These logged values combine different units. Evaluate physical
 errors, control accuracy, motion diversity and edit retention separately
 before choosing a model.
+
+## Combine caption shards for training
+
+Build one directory per shard with `native build` and the same writer and
+compiler settings. Use the same prompt builder for deployment. Keep the
+source directories for replay and editing. To train from the combined set
+
+```sh
+python -m motius.coarse.compact work/text.npz work/shard-001 work/shard-002
+```
+
+Supply `--drafts work/text.npz` to the trainer. Shard and clip order is
+preserved. The packer verifies the train split, recipe, source digests,
+unique keys, plane normals and per-clip observation hashes. Only the
+41 mandatory channels and four ground values occupy frame storage. The
+loader restores the 42 zero channels on the sampled windows, preserving
+the flow interface, overlap maps and random draws. Retain the ordinary
+full-width bank for explicit bend or orientation tracks.
+
+Packing reads one source shard at a time and needs temporary disk space
+for both a flat array and the output. The final training bank is resident
+on each worker. For one million frames the two float32 arrays require
+180 MB per worker, excluding indices. A full-width bank with ground
+information requires 348 MB for the same frame count.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from .compact import rows
 from .objective import masked
 
 
@@ -50,7 +51,7 @@ class WindowPairs:
         times = dest + torch.arange(frames, device=device)
         size = b.sizes[other, None]
         select = b.start[other, None] + torch.minimum(times, size - 1)
-        y = b.x[select]
+        y = rows(b.x, select)
         if ground:
             y = torch.cat([y, b.ground[select]], -1)
         # Absolute times on the right mapped to positions in the left.

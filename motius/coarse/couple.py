@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 
+from .compact import rows
 from .objective import masked
 
 
@@ -39,7 +40,7 @@ class UpperPairs:
                 )
 
             if not torch.allclose(
-                upper(bank.x[s]), upper(other.x[s]), rtol=0.0, atol=2.0e-5
+                upper(rows(bank.x, s)), upper(rows(other.x, s)), rtol=0.0, atol=2.0e-5
             ):
                 raise ValueError(
                     "Inconsistent torso or arm controls on paired timelines"
@@ -60,7 +61,7 @@ class UpperPairs:
         """Replay the same draft crop in the alternate lower-body execution."""
         other = self.bank.other
         idx = other.start[row, None] + torch.minimum(times, other.sizes[row, None] - 1)
-        y = other.x[idx]
+        y = rows(other.x, idx)
         if ground:
             if other.ground is None:
                 raise ValueError("Missing ground targets in the second draft bank")
