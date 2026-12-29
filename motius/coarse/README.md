@@ -1158,3 +1158,28 @@ local shortest-arc interpolation. A negative lower bound can also mean
 the test was inconclusive. Recheck the exported motion after any change
 of frame rate, interpolation or quantization. Exact wrist knots alone
 do not guarantee subframe contact or mesh clearance.
+
+## Scoring the two-step sampler during training
+
+The optional `--ensemble 6 --proper 0.75 --repulsion 1` branch scores
+six ordinary paired windows per rank at each update. Choose a positive
+count no larger than `batch - stream_batch`. Omit these flags for the
+baseline. Setting `--repulsion 0` keeps the same sampling work and uses
+only the distance to the reference. The settings are recorded in the
+resumable checkpoint.
+
+Each window supplies three independent noises and a single shared
+coarse condition. All three samples use two Euler evaluations at 0 and
+0.5 with an empty history. Only the second evaluation carries gradients.
+The target is used to compute the score after sampling. No additional
+input is needed at inference. This branch keeps the paired training
+augmentation, including any jitter or optional detail.
+
+`quality` is the mean distance from the samples to the reference.
+`spread` is the mean distance over the three distinct sample pairs.
+At unit repulsion, `distribution = quality - 0.5 * spread`. The loss
+combines trajectory RMS, mean joint distance, velocity and distances
+between rotation matrices. Extra joints contribute only on labelled
+clips. These logged values combine different units. Evaluate physical
+errors, control accuracy, motion diversity and edit retention separately
+before choosing a model.

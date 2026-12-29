@@ -65,6 +65,21 @@ def train(opts):
         if opts.graph:
             raise ValueError("Single-device graph capture only")
         dist.init_process_group(backend="nccl" if gpu else "gloo")
+    ensemble_batch = getattr(opts, "ensemble", 0)
+    score_weight = getattr(opts, "proper", 0.0)
+    repulsion = getattr(opts, "repulsion", 1.0)
+    if (
+        not np.isfinite(score_weight)
+        or score_weight < 0
+        or bool(ensemble_batch) != bool(score_weight)
+        or not 0 <= repulsion <= 1
+        or (repulsion != 1 and not ensemble_batch)
+        or not 0 <= ensemble_batch <= opts.batch - opts.stream_batch
+        or (ensemble_batch and (opts.draft_only or opts.frames < 2))
+    ):
+        raise ValueError(
+            "Set positive --proper and --ensemble within the non-streaming paired batch"
+        )
     if opts.frames % opts.patch:
         raise ValueError("Window must be a multiple of the patch size")
     torch.manual_seed(opts.seed)
@@ -217,6 +232,8 @@ def train(opts):
         inputs_sha["ground"] = opts.ground
     if opts.coherence:
         inputs_sha["coherence"] = opts.coherence
+    if ensemble_batch:
+        inputs_sha["ensemble"] = [ensemble_batch, score_weight, repulsion, 3]
     if opts.draft_only:
         # The reference supplies the rig and input statistics. No pair
         # contributes a gradient, even if the angular envelope is calibrated.
@@ -401,6 +418,14 @@ def train(opts):
             opts.acceleration,
             history,
         )
+        if ensemble_batch:
+            from .proper import ensemble
+
+            energy, quality = ensemble(
+                model, inputs, stats, fk, ensemble_batch, repulsion=repulsion
+            )
+            loss = loss + score_weight * energy
+            logged = torch.cat((loss.detach()[None], logged[1:], quality))
         return loss, logged
 
     def step_loss():
@@ -482,6 +507,8 @@ def train(opts):
         return report(ema, val, stats, fk, opts.frames)
 
     names = ("loss", "pose", "hand", "position", "speed", "tips")
+    if ensemble_batch:
+        names += ("distribution", "quality", "spread")
     if teacher is not None:
         names = ("loss",) if opts.draft_only else (*names, "weak")
         names += ("endpoint", "derivative", "axis", "prior")
@@ -580,6 +607,24 @@ def cli():
         help="Number of paired draws eligible for generated history",
     )
     parser.add_argument("--stream-overlap", type=int, default=48)
+    parser.add_argument(
+        "--ensemble",
+        type=int,
+        default=0,
+        help="Ordinary paired windows scored with three independent two-step samples",
+    )
+    parser.add_argument(
+        "--proper",
+        type=float,
+        default=0.0,
+        help="Weight for the additional energy score",
+    )
+    parser.add_argument(
+        "--repulsion",
+        type=float,
+        default=1.0,
+        help="Use one for the energy score or zero for a reconstruction ablation",
+    )
     parser.add_argument("--policy")
     parser.add_argument("--mixture", type=float, default=0.0)
     parser.add_argument(
