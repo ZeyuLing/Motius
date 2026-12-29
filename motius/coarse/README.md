@@ -1006,3 +1006,53 @@ Temporal pairing requires one draft bank, an even draft batch and a
 positive overlap shorter than a window. Train upper-layer pairing,
 alignment and reference articulation in separate runs. The checkpoint
 records the rollout and exposure settings with the training inputs.
+
+### Check motion between keyframes
+
+Use `motius.coarse.swept.Motion` on the final local joint rotations
+as 3×3 matrices and the world root in metres. For an exported
+animation, check the rotations and root read back from the file.
+
+```python
+from motius.coarse.swept import Motion
+from motius.coarse.surface import geometry
+
+path = Motion(rig, local, root)
+self_gap = path.self_clearance()
+floor_gap = path.floor()
+box = geometry(program)
+if box is not None:
+    prop_gap = path.box(box.center, box.rotation, box.extent)
+```
+
+Lengths are in metres. A `Gap` provides a conservative `lower` bound over
+all intervals. `clear` requires this bound to exceed the requested tolerance.
+A sampled negative gap has a `witness` with a possibly fractional frame and
+one or two child indices. If both `clear` and `penetrates` are false, the
+test is inconclusive. Increasing `depth` can help for a near miss.
+Observations are for diagnosis. Subdivision stops when a witness is found
+or separation has been certified.
+
+The default self test covers 1,563 pairs of segments in the Vicon73 order.
+`pairs()` returns the exact list. Each row names the two child joints.
+`radii()` gives the default ball radii of a reference adult. Override
+`radius` for a different body or use a custom `query` to restrict the
+pairs. Each segment is the convex hull of its endpoint balls. The floor
+test uses joint centres. The tests omit skin, within-hand contacts,
+support forces and other pairs outside the specified list.
+
+For a constant local marker offset, call
+`path.markers(joint_ids, active, goals, offset=offset)` with a list of K
+indices, a boolean mask of shape [T,K], world goals [T,K,3] and local
+offsets [K,3]. The result contains per-marker sample errors in `knots`,
+the largest measured errors in `observed`, conservative error bounds in
+`upper` and the number of continuous `intervals`. Only consecutive active
+samples form a constrained interval. A single active sample contributes its
+own error. Check the interval count before interpreting a zero bound.
+
+All bounds apply to local shortest-arc interpolation and linear root,
+marker-goal and box-centre translation. A rotating box follows its own
+shortest arc. The box track must have the same time samples as the motion.
+Resample both together if their rates differ. Euler-channel interpolation
+can follow a different path. If a contact should follow a rotating socket
+exactly, the linear world goal is only its chord.
