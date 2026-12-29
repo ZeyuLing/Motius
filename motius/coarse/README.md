@@ -925,3 +925,49 @@ on executed and staged curves, with the same sampling options as
 samples can move a free wrist or the torso near the floor. Use
 `refine` for preservation of the original body solve. The finger readout
 does not synthesize facial channels.
+
+### Reuse an upper performance while changing locomotion
+
+Use two programs with the same frame clock. Keep the originals to edit their
+key poses later. The composite evaluates the nonlinear shift at the first
+spine joint on every frame, at 30 Hz. The walk supplies the path, heading,
+pelvis, leg controls and any foot bindings. The performance supplies chest
+and arm movement. The compiler rejects conflicting bindings.
+
+```python
+from motius.coarse.inherit import add_upper, lock_performance, replace_gait
+
+# performance and walk are Programs. source_local is a solved [T, 73, 3, 3] take.
+edited = replace_gait(performance, walk, rig)
+cued = add_upper(edited, performance.execute(), source_local, rig)
+```
+
+Refine `cued` as a normal program. It adds sparse elbow positions, head axes
+and wrist axes measured from the source take in the new frame. It leaves
+existing detail and poles intact. The default tolerances of 15 mm and 7.5
+degrees bound the interpolated controls on the frame grid. They give no
+bound on the motion predicted by the model. The same controls can come
+from a first pass through the model when there is no measured source.
+
+For a request to keep the realized upper pose exactly, refine the locomotion
+first. Supply the resulting local rotations as `gait_local`.
+
+```python
+take = lock_performance(source_local, gait_local, edited, rig, share=0.5)
+take.check()
+```
+
+This preserves the upper pose relative to the first spine joint in the new
+heading. World wrist positions can change. The share parameter admits a
+fraction of the source pelvis pitch and roll before the foot solve. Use zero
+to retain the gait pelvis. A wrist bound to the scene conflicts with a fully
+locked upper layer. Free an arm or update the binding explicitly first.
+
+### Check a writer reply before compiling it
+
+`motius.coarse.keyfix.canonical_rows(text)` is optional. It accepts bare
+English integer words in array value positions and one missing repeat cell
+in a later row if all valid insertions yield the same row. It returns the
+reply and an edit log. Ambiguous tables raise an error. Keep the original
+reply and log, run the ordinary compiler and check scene feasibility after
+this step. Track first-pass success separately when measuring writers.
