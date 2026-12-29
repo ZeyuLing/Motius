@@ -1,4 +1,4 @@
-"""Opt-in recovery of a missing repeat, a trailing placeholder or a bare integer word.
+"""Opt-in recovery of typed repetitions, empty tails and bare integer words.
 
 All edits are auditable and limited to elapsed-frame pose rows. Do not use this
 for fixed-frame programs, grip coordinates, absolute clocks or event times.
@@ -114,13 +114,46 @@ def _literals(text, error):
     return parsed, entries
 
 
-def _expand(row, j):
+def _ankle_repeat(row, j, following):
+    """Collapse a duplicate ankle repeat only during a documented step."""
+    if (
+        j == 0
+        or not isinstance(following, list)
+        or len(following) != 8
+        or not all(
+            isinstance(x, list) and len(x) == w
+            for x, w in zip(row[2:6], _WIDTHS[:4], strict=True)
+        )
+    ):
+        return None
+    for frozen, active in [(6, 7), (7, 6)]:
+        if row[frozen : frozen + 2] != ["=", "="] or following[frozen] != "=":
+            continue
+        corrected = row[: frozen + 1] + row[frozen + 2 :]
+        if all(
+            isinstance(x[active], list) and len(x[active]) == 3
+            for x in (corrected, following)
+        ):
+            return corrected, {
+                "action": "collapse_ankle_repeat",
+                "row": j,
+                "column": frozen + 1,
+                "witness": j + 1,
+            }
+    return None
+
+
+def _expand(row, j, following=None):
     if not isinstance(row, list):
         raise TypeError(f"Invalid pose row {j}")
     if len(row) == 8:
         return row, None
     if len(row) == 9 and row[-1] == []:
         return row[:-1], {"row": j, "column": 8, "action": "remove_empty_tail"}
+    if len(row) == 9:
+        collapsed = _ankle_repeat(row, j, following)
+        if collapsed is not None:
+            return collapsed
     if j == 0 or len(row) != 7:
         raise ValueError(f"Cannot infer columns in row {j}")
     # Only an explicit trailing repeat can extend to the last ankle. This
@@ -157,7 +190,9 @@ def recover(text, *, repair_array=False):
     Does not relax validation of finite numbers, time deltas or contact spans.
     A missing typed slot can only repeat the previous row. A final repeat
     following four literal vectors can cover both ankles. An explicit empty
-    ninth column can be dropped. Malformed coordinates still raise.
+    ninth column can be dropped. Two ankle repeats can be collapsed when
+    the next row confirms the same three-vector and repeat pattern.
+    Malformed coordinates still raise.
     """
     edits = []
     try:
@@ -169,7 +204,8 @@ def recover(text, *, repair_array=False):
         raise TypeError("Expected elapsed-frame rows")
     updated = []
     for i, row in enumerate(data["rows"]):
-        row, fix = _expand(row, i)
+        following = data["rows"][i + 1] if i + 1 < len(data["rows"]) else None
+        row, fix = _expand(row, i, following)
         if fix is not None:
             edits.append(fix)
         updated.append(row)
