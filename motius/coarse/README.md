@@ -971,3 +971,38 @@ in a later row if all valid insertions yield the same row. It returns the
 reply and an edit log. Ambiguous tables raise an error. Keep the original
 reply and log, run the ordinary compiler and check scene feasibility after
 this step. Track first-pass success separately when measuring writers.
+
+### Train on generated histories and independent writer programs
+
+Keep the measured motion paired with its own controls. Supply independent
+authored controls separately in `--drafts`. There is no framewise pose label
+for a text-only program. These options use the same model and input fields
+during deployment. All are optional.
+
+Example additional flags for a pretrained model with 128 frames per crop
+and a local batch of 32 paired clips
+
+```sh
+--roll-steps 3 --stream-batch 8 --stream-overlap 48 --expose 12 \
+--drafts train.npz --draft-batch 8 --couple-time 0.65
+```
+
+* Streaming replay generates a preceding window for up to eight paired
+  examples. It conditions the next window on the generated overlap.
+* `--expose` selects the last twelve ordinary paired crops in this example.
+  A detached rollout from the original noise supplies the body input at the
+  sampled flow time. The correction fades between 0.70 and 0.90. Clean
+  targets, known frames, padding and finger channels stay unchanged.
+* With `--couple-time`, each half of the weak batch samples valid windows
+  from the same bank. On a long draft the partner start is a permutation
+  within blocks of at most 81 starts in this example. Shared absolute frames
+  share noise. A consistency loss compares body positions, velocities and
+  rotations only where distinct windows overlap. A short clip gets another
+  draw from the short population. Self-pairs receive no overlap loss.
+  A zero coefficient keeps paired sampling for a controlled ablation.
+  Omit the flag to draw independent drafts.
+
+Temporal pairing requires one draft bank, an even draft batch and a
+positive overlap shorter than a window. Train upper-layer pairing,
+alignment and reference articulation in separate runs. The checkpoint
+records the rollout and exposure settings with the training inputs.

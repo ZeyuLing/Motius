@@ -152,7 +152,14 @@ def consistency(
     activity_weight=0.0,
 ):
     """Train on draft observations and optional clip statistics, without frame labels."""
-    if activity is not None:
+    from .windows import WindowPairs, common_noise, shared_pose
+
+    timing = None
+    if isinstance(pairs, WindowPairs):
+        if pairs.bank is not drafts or alignment is not None or activity is not None:
+            raise ValueError("Incompatible overlap bank")
+        c, valid, timing = pairs.draw(batch, frames, ground=bool(ground))
+    elif activity is not None:
         if alignment is not None or activity.drafts is not drafts:
             raise ValueError("Rotation statistics need the same unaligned draft bank")
         c, valid, patterns, available = activity.sample(
@@ -175,7 +182,9 @@ def consistency(
         z = torch.randn(batch, frames, STATE, device=device)
         known = torch.zeros_like(valid)
         t = torch.rand(batch, device=device).square() * 0.8
-        if pairs is not None:
+        if timing is not None:
+            z, t = common_noise(z, t, timing)
+        elif pairs is not None:
             from .couple import share
 
             z, t = share(z, t)
@@ -243,7 +252,11 @@ def consistency(
     if pairs is not None:
         from .couple import upper_cost
 
-        cost = upper_cost(positions, world, valid)
+        cost = (
+            upper_cost(positions, world, valid)
+            if timing is None
+            else shared_pose(positions, world, timing)
+        )
         total = total + upper_weight * cost
         details.append(cost)
     if activity is not None:

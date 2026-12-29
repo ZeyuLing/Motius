@@ -91,6 +91,11 @@ def train(opts):
             raise ValueError(
                 "Paired sampling or alignment is unavailable in draft-only mode"
             )
+    exposed = getattr(opts, "expose", 0)
+    if not 0 <= exposed <= opts.batch - opts.stream_batch or (
+        exposed and (not opts.roll_steps or opts.draft_only)
+    ):
+        raise ValueError("Paired replay requires non-streaming crops and rollout steps")
     if opts.roll_steps < 0 or not 0 <= opts.stream_batch <= opts.batch:
         raise ValueError("Invalid rollout schedule")
     if opts.stream_batch:
@@ -103,7 +108,7 @@ def train(opts):
             or opts.stream_overlap % opts.patch
         ):
             raise ValueError("Expected a patch-aligned partial overlap")
-    if opts.roll_steps and not (opts.drafts or opts.stream_batch):
+    if opts.roll_steps and not (opts.drafts or opts.stream_batch or exposed):
         raise ValueError("Rollout steps require streaming crops or draft inputs")
     rig = Rig(**manifest["rig"])
     bank = None
@@ -134,7 +139,24 @@ def train(opts):
     )
     coupling = getattr(opts, "couple_upper", None)
     pairs = None
-    if coupling is not None:
+    overlap_weight = getattr(opts, "couple_time", None)
+    if overlap_weight is not None:
+        from .windows import WindowPairs
+
+        if (
+            coupling is not None
+            or getattr(opts, "articulation", 0.0)
+            or opts.alignment
+            or opts.draft_batch % 2
+            or not np.isfinite(overlap_weight)
+            or overlap_weight < 0
+        ):
+            raise ValueError(
+                "Use even uncoupled drafts and a nonnegative overlap weight"
+            )
+        pairs = WindowPairs(drafts, opts.frames, opts.stream_overlap)
+        coupling = overlap_weight
+    elif coupling is not None:
         from .couple import UpperPairs
 
         if (
@@ -186,7 +208,9 @@ def train(opts):
         if p
     }
     if pairs is not None:
-        inputs_sha["couple_upper"] = coupling
+        inputs_sha["couple_time" if overlap_weight is not None else "couple_upper"] = (
+            coupling
+        )
     if activity is not None:
         inputs_sha["articulation"] = [strength, shuffle]
     if opts.ground:
@@ -197,6 +221,8 @@ def train(opts):
         # The reference supplies the rig and input statistics. No pair
         # contributes a gradient, even if the angular envelope is calibrated.
         inputs_sha["mode"] = "draft-only-v1"
+    if exposed:
+        inputs_sha["body_replay"] = exposed
     if opts.roll_steps:
         inputs_sha["replay"] = [opts.roll_steps, opts.stream_batch, opts.stream_overlap]
     val = FrameBank(manifest, device, split="valid") if primary else None
@@ -358,6 +384,10 @@ def train(opts):
                 opts.gravity_dropout,
                 opts.prefix_noise,
             )
+        if exposed:
+            from .exposure import expose
+
+            inputs = expose(net, inputs, exposed, opts.roll_steps)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gpu):
             pred = model(*inputs[:5])
         loss, logged = losses(
@@ -464,7 +494,7 @@ def train(opts):
         if opts.coherence:
             names += ("coherence",)
         if pairs is not None:
-            names += ("upper_pair",)
+            names += ("shared_time" if overlap_weight is not None else "upper_pair",)
         if activity is not None:
             names += ("articulation",)
     with Checkpoints(out, primary and opts.async_save) as checkpoints:
@@ -582,6 +612,18 @@ def cli():
         help="Adapt only on authored programs. Keep the paired model as a frozen reference.",
     )
     parser.add_argument("--secondary-drafts")
+    parser.add_argument(
+        "--couple-time",
+        type=float,
+        default=None,
+        help="Match the common frames of two legal windows of a draft",
+    )
+    parser.add_argument(
+        "--expose",
+        type=int,
+        default=0,
+        help="Simulate the paired body path for the final N ordinary crops",
+    )
     parser.add_argument(
         "--couple-upper",
         type=float,
