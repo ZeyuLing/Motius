@@ -117,6 +117,7 @@ def balance(
     reach_margin=0.01,
     max_pitch=35.0,
     max_move=0.25,
+    ground=None,
 ):
     """Fit a smooth translation and common pitch before sampling.
 
@@ -142,6 +143,8 @@ def balance(
     root = c[:, :3].astype(float)
     t = positions(c).astype(float)
     active = maximum_filter1d(palm.any(1), 13)
+    if ground is not None:
+        active &= ground
     select = (
         palm
         | (active[:, None] & (t[:, :2, 1] < 0.14))
@@ -163,8 +166,12 @@ def balance(
     # mass much later in the clip. Reserve a small reach budget for
     # the final FK solve without retiming the flight or stance.
     _, stance = planted(t)
+    if ground is not None:
+        stance &= ground[:, None]
     short = norm(goals[:, 2:] - hips) > leg + 0.09
     active |= maximum_filter1d(((world[:, 2:] | stance[:, 2:]) & short).any(1), 7)
+    if ground is not None:
+        active &= ground
     basis = heading(c[:, 3].astype(float))
     rotaxis = basis[:, :, 0]
     ctrl = np.zeros((n, 4))
@@ -201,6 +208,8 @@ def balance(
         gain[actor[:, j]] = 0.0
         q[:, 9 + 3 * j : 12 + 3 * j] -= gain[:, None] * shift
         free = ~(world[:, j] | actor[:, j])
+        if ground is not None:
+            free &= ground
         q[free, 10 + 3 * j] = np.maximum(q[free, 10 + 3 * j], 0.045 - q[free, 1])
     for j in range(2, 4):
         q[actor[:, j], 9 + 3 * j : 12 + 3 * j] += ctrl[actor[:, j], :3]

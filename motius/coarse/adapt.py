@@ -200,7 +200,14 @@ def reconcile_trunk(program: Program, max_pitch=65.0, max_roll=50.0):
 
 
 def prepare_draft(
-    program, hip_drop=0.0, stiffness=45.0, floor=0.035, *, rig=None, literal=False
+    program,
+    hip_drop=0.0,
+    stiffness=45.0,
+    floor=0.035,
+    *,
+    rig=None,
+    literal=False,
+    ground=None,
 ):
     """Prepare an open-ended authored program. Do not change finite world locks."""
     palms = [b for b in program.bindings if b.get("palm_support")]
@@ -218,7 +225,7 @@ def prepare_draft(
         for b in palms:
             j = EFFECTORS.index(b["joint"])
             c[b["start"] : b["end"] + 1, 39 + 6 * j : 45 + 6 * j] = 0.0
-        c = balance(c, program, rig)
+        c = balance(c, program, rig, ground=ground)
     if floor is not None:
         # Lift a non-prescribed wrist that would pass through the ground.
         world, actor = constraints(program)
@@ -226,6 +233,9 @@ def prepare_draft(
             y = c[:, 10 + 3 * j] + c[:, 1]
             inc = np.maximum(0.0, floor - y)
             fixed = world[:, j] | actor[:, j]
+            if ground is not None:
+                inc[~ground] = 0.0
+                fixed |= ~ground
             if inc.any():
                 offset = fair(
                     np.zeros((len(c), 1)), inc[:, None], (inc > 0) | fixed, 26.0

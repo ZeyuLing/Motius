@@ -174,6 +174,7 @@ def apply_unbound(result, raw, joints, rig, program, keys=None, floor=True):
 
     from .clearance import clear_digits
     from .continuity import matrix, rotvec
+    from .ground import Ground
     from .kinematics import tr
 
     ref = result.local
@@ -199,17 +200,26 @@ def apply_unbound(result, raw, joints, rig, program, keys=None, floor=True):
             proposed[np.ix_(keep, group)] = ref[np.ix_(keep, group)]
         sides.append((wrist, end, group, keep))
     if floor and sides:
+        present = (
+            floor.active(len(ref), program)
+            if isinstance(floor, Ground)
+            else np.ones(len(ref), bool)
+        )
         # The solved wrist remains fixed. Move phalanges only and commit
         # a side only when its signed floor clearance is still feasible.
         clear_digits(
-            proposed, rig, result.root, np.ones((len(ref), 2), bool), clearance=0.002
+            proposed,
+            rig,
+            result.root,
+            np.repeat(present[:, None], 2, axis=1),
+            clearance=0.002,
         )
         after = rig.positions(proposed, result.root)
     for wrist, end, group, keep in sides:
         if floor:
             target = np.minimum(0, xyz[:, wrist:end, 1].min(axis=1))
             achieved = after[:, wrist:end, 1].min(axis=1)
-            if np.any((~keep) & (achieved < target - 1e-6)):
+            if np.any(present & (~keep) & (achieved < target - 1e-6)):
                 continue
         where = np.ix_(~keep, group)
         ref[where] = proposed[where]

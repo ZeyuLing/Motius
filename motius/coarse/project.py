@@ -19,6 +19,7 @@ from .continuity import (
     transport_pole,
     tuck,
 )
+from .ground import Ground
 from .kinematics import (
     BASES,
     BENDS,
@@ -388,6 +389,16 @@ def project(
         curves = np.pad(curves, ((0, 0), (0, WIDTH - CORE)))
     elif curves.shape != (n, WIDTH):
         raise ValueError("Expected core or full executable curves")
+    dy = None
+    if isinstance(floor, Ground):
+        active = floor.active(n, program)
+        if not active.any():
+            auto_support = False
+        elif not active.all():
+            curves, dy, prop_offset = floor.lift(
+                curves, rig, program, active, root_limit, prop_offset
+            )
+        floor = bool(active.any())
     original = local[:, BODY73].astype(np.float64)
     g = to_global(orthogonalize(original))
     root = curves[:, :3].astype(np.float64)
@@ -754,6 +765,8 @@ def project(
         from .arcs import apply
 
         output = apply(output, curves, program, rig, floor=floor, offset=prop_offset)
+    if dy is not None:
+        Ground.restore(output, dy, rig)
     return output.check() if strict else output
 
 

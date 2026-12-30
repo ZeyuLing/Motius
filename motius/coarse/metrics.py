@@ -22,12 +22,20 @@ def circular(delta):
     return np.rad2deg(abs((delta + np.pi) % (np.pi * 2) - np.pi))
 
 
-def measure(local, root, curves, rig, program):
+def measure(local, root, curves, rig, program, *, ground=None):
     world = to_global(local[:, BODY73])
     x = fk(world, rig.body, root)
     command = positions(curves)
     actual = x[:, TIPS]
-    goals, support = planted(command)
+    if ground is None:
+        present = slice(None)
+        goals, support = planted(command)
+    else:
+        present = ground.active(len(command), program)
+        goals = command.astype(float)
+        support = np.zeros(command.shape[:2], bool)
+        for i, j in ground.spans:
+            goals[i : j + 1], support[i : j + 1] = planted(command[i : j + 1])
     world_fixed, relative = constraints(program)
     attached = world_fixed | relative
     goals[attached] = command[attached]
@@ -46,6 +54,7 @@ def measure(local, root, curves, rig, program):
     accel = np.diff(dt, axis=0)
     dvel = np.diff(actual - command, axis=0)
     linear = rig.positions(local, root)
+    linear = linear[present]
     toe = linear[:, [66, 67, 71, 72], 1]
     floor = np.minimum(0, toe.min(axis=1))
     rg = np.linalg.norm(root - curves[:, :3], axis=-1)

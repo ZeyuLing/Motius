@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 
 from .adapt import bind_curves, level_for_sampling, prepare_draft
 from .edit import local_keys, sample_rotations
+from .ground import Ground
 from .interaction import scene
 from .kinematics import FPS, PARENT, Rig, indices, norm, quat_matrix, to_global
 from .program import Program, observed
@@ -237,12 +238,15 @@ class Animation:
     raw: np.ndarray
     final: Result
     rig: Rig
+    ground: Ground | None = None
 
     def metrics(self):
         from .metrics import measure
 
         def score(q, root):
-            return measure(q, root, self.curves, self.rig, self.program)
+            return measure(
+                q, root, self.curves, self.rig, self.program, ground=self.ground
+            )
 
         m = score(self.final.local, self.final.root)
         if self.final.marker_error is not None:
@@ -286,6 +290,15 @@ class Animation:
             goals=self.final.goals,
             residual=self.final.residual,
             program=json.dumps(self.program.to_dict(), ensure_ascii=False),
+            **(
+                {
+                    "ground_spans": np.asarray(
+                        self.ground.spans, dtype=np.int64
+                    ).reshape(-1, 2)
+                }
+                if self.ground is not None
+                else {}
+            ),
         )
 
 
@@ -305,6 +318,9 @@ def execution(
     Every producer of author supervision uses the same function as inference.
     The inverse affects playback only and never becomes a learned input.
     """
+    on_plane = (
+        floor.active(program.frames, program) if isinstance(floor, Ground) else None
+    )
     if any(b.get("palm_support") for b in program.bindings):
         authored = True
     if (hip_drop or literal) and not authored:
@@ -316,6 +332,7 @@ def execution(
             program,
             hip_drop,
             floor=0.035 if floor else None,
+            ground=on_plane,
             rig=rig,
             literal=literal,
         )
@@ -395,4 +412,11 @@ def refine(
         apply_unbound(
             result, raw, sampler.fingers.joints, sampler.rig, program, fingers, floor
         )
-    return Animation(program, c, raw, result, sampler.rig)
+    return Animation(
+        program,
+        c,
+        raw,
+        result,
+        sampler.rig,
+        floor if isinstance(floor, Ground) else None,
+    )
