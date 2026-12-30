@@ -363,12 +363,20 @@ def project(
     prop_offset=None,
     reach=False,
     turn_prior=None,
+    support_repair=0.0,
 ):
     """Resolve only executable constraints exactly; leave ordinary trajectory points soft.
 
     The result carries a residual for every frame. strict=True rejects violations
     instead of stretching bones or silently moving a prescribed contact.
     """
+    if (
+        isinstance(support_repair, (bool, np.bool_))
+        or not isinstance(support_repair, (int, float, np.integer, np.floating))
+        or not np.isfinite(support_repair)
+        or support_repair < 0.0
+    ):
+        raise ValueError("Expected a nonnegative support repair limit in metres")
     if reach not in (False, True, "all"):
         raise ValueError("Expected a boolean or 'all' for reach")
     if not 0 <= soft <= 1 or root_limit < 0:
@@ -721,6 +729,27 @@ def project(
 
             reduce_excursions(output, rig, anchor)
 
+    # No correction may supersede explicit contacts, optional bend or facing
+    # channels, protected edits, or a different floor convention.
+    if (
+        support_repair
+        and auto_support
+        and floor
+        and guard
+        and continuity
+        and not frozen_upper
+        and not frozen_digits
+        and prop_offset is None
+        and 0 < soft < 1
+        and not np.any(curves[:, CORE:])
+        and (
+            program is None
+            or (not program.bindings and set(program.tracks).issubset(CORE_TRACKS))
+        )
+    ):
+        from .repair import repair_support
+
+        output = repair_support(output, rig, support_repair, strict=strict)
     return output.check() if strict else output
 
 

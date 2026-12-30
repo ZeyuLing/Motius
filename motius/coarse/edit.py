@@ -275,6 +275,7 @@ def retarget(
     root_limit=0.14,
     balance=True,
     balance_limit=0.14,
+    preserve_flexion=False,
 ):
     """Retarget a performance under world pins or a translatable rigid prop.
 
@@ -285,7 +286,11 @@ def retarget(
     world_pins fixes the prop in world space at specific frames even when movable.
     The optional posture adjustment and final reach solver have separate
     translation budgets, balance_limit and root_limit, respectively.
+    With preserve_flexion=True the arms of a two-handed box or shaft
+    may use the remaining shoulder freedom to match the source bend.
     """
+    if not isinstance(preserve_flexion, (bool, np.bool_)):
+        raise TypeError("Expected preserve_flexion to be a boolean")
     if not program.bindings:
         raise ValueError("Provide an interaction to retarget")
     n = len(curves)
@@ -385,6 +390,13 @@ def retarget(
         if not np.allclose(arc, translation, rtol=0, atol=1e-8):
             options.append(solve(arc))
         selected = choose_path(source, target, vector, gap, options, strict=strict)
+    if preserve_flexion:
+        from .arm_posture import preserve_flexion as adjust
+
+        selected = (
+            adjust(source, curves, program, canonical, target, *selected),
+            selected[1],
+        )
     if strict:
         selected[0].check()
     return selected

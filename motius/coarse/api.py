@@ -307,6 +307,7 @@ def refine(
     level=None,
     reach=False,
     turn_prior=None,
+    support_repair=0.0,
     **sampling,
 ):
     """The only learned condition is computed from the executable tracks."""
@@ -341,6 +342,7 @@ def refine(
         frozen_digits=bool(fingers),
         reach=reach,
         turn_prior=turn_prior,
+        support_repair=support_repair,
     )
     if ref is not raw:
         from .fingers import apply_unbound
