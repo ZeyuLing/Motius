@@ -1262,6 +1262,21 @@ spline weight in quarters. Use `reference.program` for playback. The flow
 receives only the executed curves. Pose names, interpolation choices and
 the measurement stay outside the network.
 
+## Use a total duration in the caption
+
+For free keyframe or footwork rows, set `Recipe(..., duration_header=True)`
+or pass `--duration-header`. Start the caption with a separate clause such
+as `约2.43秒，屈膝转身` or `Duration: 2.43s. Turn left.`. Both request 73
+samples at 30 Hz. Seconds here refer to playback length, including the
+first frame. The fixed notation separately counts elapsed frame intervals.
+
+The option changes compilation only. Without a header, the usual clock
+applies. A local time such as `0.3秒时抬手` does not select a total duration.
+The compiler rescales named poses together, retains each hand contact
+in world coordinates and rejects durations that would merge distinct
+poses or truncate support. Explicit event or scene tracks need their own
+matching clock. Use a separate recipe for external event annotation.
+
 ## Refining a hand support edit
 
 Use `motius.coarse.ledge` on a 30 Hz Vicon73 take after posing the

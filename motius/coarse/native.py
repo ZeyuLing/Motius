@@ -128,9 +128,21 @@ class Recipe:
     normalize_minus: bool = False
     travel: TravelPrompt | None = None
     recover_rows: bool = False
+    duration_header: bool = False
 
     def __post_init__(self):
         template(self.notation, self.elapsed)
+        if type(self.duration_header) is not bool or (
+            self.duration_header
+            and (
+                self.elapsed is not None
+                or self.annotator is not None
+                or self.notation not in ("keyframes", "footwork")
+            )
+        ):
+            raise ValueError(
+                "Duration headers require keyframes or footwork without an external event clock"
+            )
         if self.travel is not None and (
             self.notation != "keyframes" or not isinstance(self.travel, TravelPrompt)
         ):
@@ -174,6 +186,8 @@ class Recipe:
             fields["travel"] = self.travel.identity()
         if self.recover_rows:
             fields["recover_rows"] = 4
+        if self.duration_header:
+            fields["duration_header"] = 1
         if self.normalize_minus:
             fields["numeric_minus"] = 1
         if self.annotator is not None:
@@ -278,6 +292,22 @@ class Recipe:
             )
         if data.get("scene") is not None:
             raise ValueError("This single-actor writer has no scene track")
+        if self.duration_header and caption is not None:
+            from .duration import header_frames, set_duration
+
+            length = header_frames(caption)
+            if length is not None:
+                program = compile_program(data, palms=self.palms)
+                if any(
+                    data.get(k) for k in ("objects", "events", "bindings", "fingers")
+                ):
+                    if program.frames != length:
+                        raise ValueError(
+                            "Reconcile explicit event times with the duration header"
+                        )
+                else:
+                    program = set_duration(program, length)
+                return program, repair_at, None
         if isinstance(self.clock, MotionClock):
             p = compile_program(data, palms=self.palms)
             if any(data.get(k) for k in ("objects", "events", "bindings", "fingers")):
@@ -602,6 +632,11 @@ def main():
         help="Use prior.npz and proxy.npy only for untimed input",
     )
     p.add_argument(
+        "--duration-header",
+        action="store_true",
+        help="Honor a leading total duration on free keyframe and footwork rows",
+    )
+    p.add_argument(
         "--recover-rows",
         action="store_true",
         help="Recover limited repeated cells and simple numeral words. Log all edits.",
@@ -667,6 +702,7 @@ def main():
         normalize_minus=a.normalize_minus,
         travel=travel,
         recover_rows=a.recover_rows,
+        duration_header=a.duration_header,
         annotator=a.annotator,
         meter=not a.preserve_subdivision,
         stance=StanceMap.load(a.stance) if a.stance else None,
