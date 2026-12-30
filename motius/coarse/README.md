@@ -1197,6 +1197,33 @@ clips. These logged values combine different units. Evaluate physical
 errors, control accuracy, motion diversity and edit retention separately
 before choosing a model.
 
+### Estimate control tolerance from a paired recording
+
+With the ensemble enabled, the following settings score three two-step
+samples on the last six ordinary paired windows of each local batch.
+
+```sh
+--ensemble 6 --proper 0.75 --repulsion 0.55 --precise --tether 0.9
+```
+
+`--precise` restores the 41 mandatory observations before jitter and gravity
+dropout on the ensemble branch. The 42 optional channels retain their detail
+dropout. The main flow loss still uses the augmented inputs. In a streaming
+batch, only ordinary windows provide the clean controls.
+
+For each wrist and ankle, measure how far the recorded joint is from the
+coarse trajectory in the original yaw frame. Each sample pays only the
+positive excess over that distance. Repeat the same comparison for
+consecutive differences of the residual vectors with a weight of one half.
+Ignore padded frames and differences across invalid frames. The training
+log reports this mean as `excess`. The extra loss is
+`proper * (distribution + tether * excess)`. The tolerance comes from
+the recording during training. Text-only programs use the existing weak
+objective. No tolerance field is needed during generation or editing.
+
+Omit `--precise` and `--tether` to retain the original training path.
+The checkpoint records the paired scoring settings for exact resumption.
+
 ## Combine caption shards for training
 
 Build one directory per shard with `native build` and the same writer and

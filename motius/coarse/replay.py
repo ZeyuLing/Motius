@@ -92,13 +92,13 @@ def prior_window(net, inputs, width, overlap, steps, *, cached=None, noise=None)
     return prepared, carry, complete[:, -overlap:]
 
 
-def streaming_inputs(net, bank, stats, opts):
+def streaming_inputs(net, bank, stats, opts, *, return_controls=False):
     """Preserve the batch budget. Roll only the requested subset without gradients."""
     m, w, o = opts.stream_batch, opts.frames, opts.stream_overlap
 
     def draw(n, size, history):
         batch = bank.sample(n, size, views=not opts.one_view)
-        return training_inputs(
+        prepared = training_inputs(
             batch,
             stats,
             opts.detail,
@@ -109,15 +109,22 @@ def streaming_inputs(net, bank, stats, opts):
             opts.prefix_noise,
         )
 
+        return prepared, batch[0]
+
     # A disabled clean prefix avoids injecting a GT observation into the
     # synthetic previous window or the uncommitted tail of a cached window.
     first, carry, prior = prior_window(
-        net, draw(m, 2 * w - o, 0.0), w, o, opts.roll_steps
+        net, draw(m, 2 * w - o, 0.0)[0], w, o, opts.roll_steps
     )
     if m < opts.batch:
-        prepared = combine(first, draw(opts.batch - m, w, opts.history))
+        ordinary, controls = draw(opts.batch - m, w, opts.history)
+        prepared = combine(first, ordinary)
     else:
+        if return_controls:
+            raise ValueError("Clean observations require ordinary paired windows")
         prepared = first
+    if return_controls:
+        return prepared, (carry, prior), controls
     return prepared, (carry, prior)
 
 

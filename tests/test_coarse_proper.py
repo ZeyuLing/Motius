@@ -13,7 +13,13 @@ from motius.coarse import train
 from motius.coarse.flow import Config, MotionFlow
 from motius.coarse.kinematics import BODY, BODY73, PARENT, Rig
 from motius.coarse.objective import Positions, project6, training_inputs
-from motius.coarse.proper import ensemble, paired_terms, score
+from motius.coarse.proper import (
+    ensemble,
+    paired_terms,
+    precise_controls,
+    score,
+    tolerance,
+)
 from motius.coarse.sample import solve
 from motius.coarse.space import change_state
 
@@ -176,6 +182,10 @@ def test_deployed_path_without_truth_or_prefix(moving):
     "args",
     [
         ["--proper", "1"],
+        ["--precise"],
+        ["--tether", "1"],
+        ["--ensemble", "1", "--proper", "1", "--precise", "--tether", "-1"],
+        ["--ensemble", "1", "--proper", "1", "--precise", "--tether", "inf"],
         ["--ensemble", "1"],
         ["--repulsion", "0"],
         ["--proper", "1", "--ensemble", "4", "--stream-batch", "1"],
@@ -262,6 +272,186 @@ def test_end_to_end_cpu_and_resume(monkeypatch, tmp_path):
     for r in records:
         assert np.isfinite(r["grad"]) and r["spread"] > 0
         assert r["distribution"] == pytest.approx(r["quality"] - 0.5 * r["spread"])
+    execute(tmp_path / "separate")
+    ref = torch.load(
+        tmp_path / "separate" / "ema.pt", weights_only=True, map_location="cpu"
+    )["ema"]
+    restored = torch.load(folder / "ema.pt", weights_only=True, map_location="cpu")[
+        "ema"
+    ]
+    for k, w in restored.items():
+        torch.testing.assert_close(w, ref[k], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("move", [True, False])
+def test_clean_without_noise_or_detail_leak(move):
+    torch.manual_seed(772)
+    s = stats()
+    bank = batch(6, 32)
+    net = MotionFlow(Config(width=32, head=16, depth=2, moving_frames=move))
+    fk = Positions(skeleton().body)
+    q = training_inputs(
+        bank, s, detail=0.0, moving_frames=move, augmentation=0.1, gravity_dropout=0.2
+    )
+    target = training_inputs(bank, s, detail=0.0, moving_frames=move)
+    c = precise_controls(bank[0], q[2], move, s)
+    assert not torch.equal(q[2], c)
+    torch.testing.assert_close(c, target[2], rtol=0.0, atol=0.0)
+    assert not c[..., 41:].any()
+    seen = []
+
+    def capture(m, args):
+        seen.append(args[2].detach())
+
+    with net.register_forward_pre_hook(capture):
+        loss, stats0 = ensemble(net, q, s, fk, 3, controls=bank[0], tether=1.0)
+    assert len(seen) == 2
+    for observed in seen:
+        torch.testing.assert_close(
+            observed, c[-3:].repeat_interleave(3, 0), atol=0.0, rtol=0.0
+        )
+    assert stats0.shape == (4,) and not stats0.requires_grad and stats0[-1] > 0.0
+    torch.testing.assert_close(loss, stats0[0] + stats0[-1])
+    loss.backward()
+    assert net.body.weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError):
+        ensemble(net, q, s, fk, 3, tether=1.0)
+    for t in (float("nan"), -1.0, float("inf")):
+        with pytest.raises(ValueError):
+            ensemble(net, q, s, fk, 3, controls=bank[0], tether=t)
+    with pytest.raises(ValueError):
+        tolerance(
+            torch.zeros(2, 1, 4, 438),
+            torch.zeros(2, 3, 438),
+            torch.zeros(2, 4, 83),
+            torch.ones(2, 4, dtype=torch.bool),
+            fk,
+        )
+    with pytest.raises(ValueError):
+        ensemble(net, q, s, fk, 3, controls=bank[0][-2:])
+
+
+def test_no_penalty_inside_per_frame_tolerance():
+    torch.manual_seed(885)
+    pred, y, valid, _full, fk = data()
+    goal = pred[:, 0].clone()
+    raw = torch.zeros((*y.shape[:2], 83))
+    raw[..., 17:29] = fk(goal).index_select(-2, fk.tips).flatten(-2)
+    for case in [goal, y]:
+        assert (
+            float(tolerance(case[:, None].expand_as(pred), y, raw, valid, fk)) < 1.0e-6
+        )
+    pred.requires_grad_()
+    term = tolerance(pred, goal, raw, valid, fk)
+    assert term > 0 and not tolerance(pred, goal, raw, valid & False, fk)
+    term.backward()
+    assert torch.isfinite(pred.grad).all() and not pred.grad[1, :, 7:].any()
+    assert not pred.grad[..., 144:].any() and pred.grad[..., 0:144].abs().sum() > 0
+    changed = raw.clone()
+    changed[1, 7:] = 34.0
+    torch.testing.assert_close(tolerance(pred, goal, changed, valid, fk), term)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_annotated_ensemble_resume(monkeypatch, tmp_path, stream):
+    class Toy:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def moments(self, moving):
+            return stats()
+
+        def sample(self, b, t, views=True):
+            return batch(b, t)
+
+    rig = skeleton()
+    manifest = {"rig": rig.as_dict(), "summary": {}}
+    source = tmp_path / "manifest.json"
+    source.write_text(json.dumps(manifest))
+    monkeypatch.setattr(train, "FrameBank", Toy)
+    monkeypatch.setattr(train, "validate", lambda *a, **k: manifest)
+    from dataclasses import asdict
+
+    config = Config(width=32, depth=2, head=16, moving_frames=True)
+    init = tmp_path / "init.pt"
+    torch.save(
+        {
+            "config": asdict(config),
+            "ema": MotionFlow(config).state_dict(),
+            "stats": stats(),
+        },
+        init,
+    )
+
+    def execute(path, *extra, repulsion=0.55, tether=0.9):
+        command = [
+            "train",
+            str(source),
+            str(path),
+            "--batch",
+            "4",
+            "--device",
+            "cpu",
+            "--steps",
+            "4",
+            "--warmup",
+            "1",
+            "--save-every",
+            "2",
+            "--log-every",
+            "1",
+            "--moving-frames",
+            "--width",
+            "32",
+            "--depth",
+            "2",
+            "--head",
+            "16",
+            "--frames",
+            "16",
+            "--ensemble",
+            "2",
+            "--proper",
+            ".75",
+            "--repulsion",
+            str(repulsion),
+            "--precise",
+            "--tether",
+            str(tether),
+            *extra,
+        ]
+        if stream:
+            command += [
+                "--stream-batch",
+                "1",
+                "--roll-steps",
+                "3",
+                "--stream-overlap",
+                "6",
+                "--expose",
+                "2",
+            ]
+        if stream and "--resume" not in command:
+            command += ["--init", str(init)]
+        monkeypatch.setattr(sys, "argv", command)
+        train.cli()
+
+    folder = tmp_path / "run"
+    execute(folder, "--stop-at", "2")
+    ckpt = folder / "resume.pt"
+    old = torch.load(ckpt, weights_only=True, map_location="cpu")
+    assert old["inputs_sha"]["ensemble"] == [2, 0.75, 0.55, 3]
+    assert old["inputs_sha"]["precise"] == [1, 0.9]
+    assert old["step"] == 2
+    with pytest.raises(ValueError):
+        execute(folder, "--resume", str(ckpt), tether=0.0)
+    execute(folder, "--resume", str(ckpt))
+    records = [json.loads(s) for s in (folder / "train.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in records] == list(range(1, 5))
+    for r in records:
+        assert np.isfinite(r["grad"]) and r["spread"] > 0
+        assert r["distribution"] == pytest.approx(r["quality"] - 0.275 * r["spread"])
+        assert r["excess"] > 0.0
     execute(tmp_path / "separate")
     ref = torch.load(
         tmp_path / "separate" / "ema.pt", weights_only=True, map_location="cpu"

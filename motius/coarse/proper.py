@@ -8,6 +8,8 @@ The additional branch sees neither the supervised endpoint nor the prefix.
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from .objective import masked, project6
@@ -90,12 +92,72 @@ def score(samples, truth, valid, full, fk, *, repulsion=1.0):
     return energy, torch.stack((energy, match, pair)).detach()
 
 
-def ensemble(net, inputs, stats, fk, count, *, draws=3, repulsion=1.0, noise=None):
+def tolerance(pred, truth, raw, valid, fk):
+    """Penalize each draw only outside the observed reconstruction error.
+
+    The projector is fixed FK. For paired recordings, both curves and the
+    recording use the moving yaw frame, so lengths have units of metres.
+    Motion not captured by a lossy program can still have a nonzero residual.
+    """
+    if (
+        pred.ndim != 4
+        or truth.shape != pred.shape[:1] + pred.shape[2:]
+        or valid.shape != truth.shape[:2]
+        or raw.shape != (*valid.shape, 83)
+    ):
+        raise ValueError("Expected aligned draws, reference, mask and observations")
+    obs = raw[..., 17:29].unflatten(-1, (4, 3))
+    actual = fk(torch.cat((truth[:, None], pred), 1)).index_select(-2, fk.tips)
+    diff = actual - obs[:, None]
+
+    def error(x, keep):
+        d = (x.square().sum(-1) + 1.0e-8).sqrt()
+        # The tolerance is a measured number and never an input to the flow.
+        loss = (d[:, 1:] - d[:, :1].detach()).clamp_min(0.0)
+        return means(loss.mean(-1), keep).mean(1)
+
+    position = error(diff, valid)
+    velocity = error(diff.diff(dim=2), valid[:, 1:] & valid[:, :-1])
+    return masked(position, valid.any(1)) + 0.5 * masked(
+        velocity, (valid[:, 1:] & valid[:, :-1]).any(1)
+    )
+
+
+def precise_controls(raw, augmented, moving_frames, stats):
+    """Use the clean 41 controls, preserving the paired optional drop mask."""
+    from .flow import standardize
+    from .space import moving
+
+    c = standardize(moving(raw, moving_frames)[0], stats)
+    return torch.cat((c[..., :41], augmented[..., 41:]), -1)
+
+
+def ensemble(
+    net,
+    inputs,
+    stats,
+    fk,
+    count,
+    *,
+    draws=3,
+    repulsion=1.0,
+    noise=None,
+    controls=None,
+    tether=0.0,
+):
     """Additional training score for the ordinary crops at the end of a batch."""
     _, _, c, valid, _, target, full, frames = inputs
     if count <= 0 or count > len(c) or draws not in (2, 3):
         raise ValueError("Check ensemble size")
-    obs = c[-count:].repeat_interleave(draws, 0)
+    obs = c[-count:]
+    if controls is not None:
+        if len(controls) < count or controls.shape[1:] != c.shape[1:]:
+            raise ValueError("Batch size or observed channels do not match")
+        raw_c = controls[-count:]
+        obs = precise_controls(raw_c, obs, frames is not None, stats)
+    if not math.isfinite(tether) or tether < 0 or (tether and controls is None):
+        raise ValueError("Expected nonnegative coefficient with clean observations")
+    obs = obs.repeat_interleave(draws, 0)
     mask = valid[-count:].repeat_interleave(draws, 0)
     known = torch.zeros_like(mask)
     clean = target[-count:]
@@ -130,11 +192,12 @@ def ensemble(net, inputs, stats, fk, count, *, draws=3, repulsion=1.0, noise=Non
 
     y = change_state(physical(clean), lift(1), inverse=True)
     pred = change_state(physical(second), lift(draws), inverse=True)
-    return score(
-        pred.unflatten(0, (count, draws)),
-        y,
-        valid[-count:],
-        full[-count:],
-        fk,
-        repulsion=repulsion,
+    samples = pred.unflatten(0, (count, draws))
+    energy, log = score(
+        samples, y, valid[-count:], full[-count:], fk, repulsion=repulsion
     )
+    if controls is not None:
+        gap = tolerance(samples, y, raw_c, valid[-count:], fk)
+        energy = energy + tether * gap
+        log = torch.cat([log, gap.detach()[None]])
+    return energy, log

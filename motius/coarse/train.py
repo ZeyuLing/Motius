@@ -80,6 +80,17 @@ def train(opts):
         raise ValueError(
             "Set positive --proper and --ensemble within the non-streaming paired batch"
         )
+    precise = getattr(opts, "precise", False)
+    tether = getattr(opts, "tether", 0.0)
+    if (
+        (precise and not ensemble_batch)
+        or (tether and not precise)
+        or not np.isfinite(tether)
+        or tether < 0
+    ):
+        raise ValueError(
+            "Use --precise with an ensemble and a finite nonnegative --tether"
+        )
     if opts.frames % opts.patch:
         raise ValueError("Window must be a multiple of the patch size")
     torch.manual_seed(opts.seed)
@@ -234,6 +245,8 @@ def train(opts):
         inputs_sha["coherence"] = opts.coherence
     if ensemble_batch:
         inputs_sha["ensemble"] = [ensemble_batch, score_weight, repulsion, 3]
+        if precise:
+            inputs_sha["precise"] = [1, tether]
     if opts.draft_only:
         # The reference supplies the rig and input statistics. No pair
         # contributes a gradient, even if the angular envelope is calibrated.
@@ -384,13 +397,21 @@ def train(opts):
     )
 
     def paired_loss():
+        controls = None
         history = None
         if opts.stream_batch:
             from .replay import streaming_inputs
 
-            inputs, history = streaming_inputs(net, bank, stats, opts)
+            if precise:
+                inputs, history, controls = streaming_inputs(
+                    net, bank, stats, opts, return_controls=True
+                )
+            else:
+                inputs, history = streaming_inputs(net, bank, stats, opts)
         else:
             batch = bank.sample(opts.batch, opts.frames, views=not opts.one_view)
+            if precise:
+                controls = batch[0]
             inputs = training_inputs(
                 batch,
                 stats,
@@ -422,7 +443,14 @@ def train(opts):
             from .proper import ensemble
 
             energy, quality = ensemble(
-                model, inputs, stats, fk, ensemble_batch, repulsion=repulsion
+                model,
+                inputs,
+                stats,
+                fk,
+                ensemble_batch,
+                repulsion=repulsion,
+                controls=controls,
+                tether=tether,
             )
             loss = loss + score_weight * energy
             logged = torch.cat((loss.detach()[None], logged[1:], quality))
@@ -509,6 +537,8 @@ def train(opts):
     names = ("loss", "pose", "hand", "position", "speed", "tips")
     if ensemble_batch:
         names += ("distribution", "quality", "spread")
+        if precise:
+            names += ("excess",)
     if teacher is not None:
         names = ("loss",) if opts.draft_only else (*names, "weak")
         names += ("endpoint", "derivative", "axis", "prior")
@@ -618,6 +648,17 @@ def cli():
         type=float,
         default=0.0,
         help="Weight for the additional energy score",
+    )
+    parser.add_argument(
+        "--precise",
+        action="store_true",
+        help="Score two-step samples using the original mandatory controls",
+    )
+    parser.add_argument(
+        "--tether",
+        type=float,
+        default=0.0,
+        help="Penalize wrist and ankle errors beyond the measured recording residual",
     )
     parser.add_argument(
         "--repulsion",
