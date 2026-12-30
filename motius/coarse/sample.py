@@ -230,17 +230,46 @@ class Sampler:
             fingers = install(hand_head, path, net, rig)
         return cls(net.to(device).eval(), stats, rig, fingers, reference)
 
-    def generate(self, curves, seed=42, *, recurrence=0.0, **kwargs):
+    def _memory(self, policy, window, seed, strength):
+        if policy not in ("recent", "archive"):
+            raise ValueError("Expected recent or archive noise memory")
+        if not strength:
+            return None
+        if policy == "archive":
+            from .archive import Archive
+
+            return Archive(
+                window, seed=seed, patch=self.net.cfg.patch, strength=strength
+            )
+        return Recurrence(window, patch=self.net.cfg.patch, strength=strength)
+
+    def generate(
+        self, curves, seed=42, *, recurrence=0.0, noise_memory="recent", **kwargs
+    ):
         return self._predict(
-            curves, seed, recurrence=recurrence, paired=False, **kwargs
+            curves,
+            seed,
+            recurrence=recurrence,
+            noise_memory=noise_memory,
+            paired=False,
+            **kwargs,
         )[0]
 
-    def generate_pair(self, curves, seed=42, *, recurrence=0.0, **kwargs):
+    def generate_pair(
+        self, curves, seed=42, *, recurrence=0.0, noise_memory="recent", **kwargs
+    ):
         """Return the adapted sample and the original contact solver input."""
-        return self._predict(curves, seed, recurrence=recurrence, paired=True, **kwargs)
+        return self._predict(
+            curves,
+            seed,
+            recurrence=recurrence,
+            noise_memory=noise_memory,
+            paired=True,
+            **kwargs,
+        )
 
     @torch.no_grad()
-    def _predict(self, curves, seed, *, recurrence, paired, **kwargs):
+    def _predict(self, curves, seed, *, recurrence, paired, noise_memory, **kwargs):
         from .program import condition
 
         device = self.stats["cm"].device
@@ -254,10 +283,8 @@ class Sampler:
         )
         c, basis = moving(c, self.net.cfg.moving_frames)
         c = standardize(c, self.stats)
-        if recurrence:
-            cache = Recurrence(
-                kwargs.get("window", 128), patch=self.net.cfg.patch, strength=recurrence
-            )
+        cache = self._memory(noise_memory, kwargs.get("window", 128), seed, recurrence)
+        if cache is not None:
             z = cache.apply(c[0], z[0])[None]
         net = self.net
         if paired and self.reference is not None:
@@ -297,6 +324,7 @@ class Sampler:
         noise=None,
         mode="cached",
         recurrence=0.0,
+        noise_memory="recent",
     ):
         """Yield irrevocable rotation blocks from an iterator of [n,63] arrays.
 
@@ -305,26 +333,35 @@ class Sampler:
         Supply [T,438] noise to compare with the batched buffered solver.
         With recurrence enabled, supply the independent draws before coupling.
         Values in (0,1] correlate only remote, similar control phrases.
+        noise_memory="archive" couples distant returns through addresses
+        computed from the controls and seed. The default is "recent".
         With a finger readout the next block must supply an additional seven
         poses for the last frames of the current block, except at end of input.
         """
         blocks = self._stream(
-            chunks, seed, window, overlap, steps, noise, mode, recurrence
+            chunks, seed, window, overlap, steps, noise, mode, recurrence, noise_memory
         )
         yield from (self.fingers.stream(blocks) if self.fingers else blocks)
 
-    def _stream(self, chunks, seed, window, overlap, steps, noise, mode, recurrence):
+    def _stream(
+        self,
+        chunks,
+        seed,
+        window,
+        overlap,
+        steps,
+        noise,
+        mode,
+        recurrence,
+        noise_memory="recent",
+    ):
         from .program import WIDTH, condition
 
         if steps < 1 or not 0 <= overlap < window or mode not in ("cached", "buffered"):
             raise ValueError("Invalid streaming schedule")
         device = self.stats["cm"].device
         generator = torch.Generator(device=device).manual_seed(seed)
-        memory = (
-            Recurrence(window, patch=self.net.cfg.patch, strength=recurrence)
-            if recurrence
-            else None
-        )
+        memory = self._memory(noise_memory, window, seed, recurrence)
         blocks = iter(chunks)
         delay = overlap // 2
         buf = np.empty((window + 2, WIDTH), np.float32)

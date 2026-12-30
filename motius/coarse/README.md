@@ -1007,6 +1007,29 @@ positive overlap shorter than a window. Train upper-layer pairing,
 alignment and reference articulation in separate runs. The checkpoint
 records the rollout and exposure settings with the training inputs.
 
+### Repeating a gesture after a long interval
+
+Pass `--mode cached --window 128 --overlap 48 --steps 2 --recurrence 0.989 --noise-memory archive`
+to couple noise on remote returns of the same coarse movement. In Python
+use the same arguments with underscores in `Sampler.generate` or
+`Sampler.stream`. The default memory is `recent`. A recurrence of zero
+disables both policies.
+
+For each new frame, the archive quantizes standardized controls at the
+current frame and 4 and 12 frames in the past. It searches up to 48
+windows of recent descriptors. A sufficiently close match can reuse a
+seeded Gaussian component. An identical quantized descriptor can also
+regenerate an address after it leaves the ring. The address is unavailable
+for the next window minus one frame, so overlapping windows retain
+independent noise within each window. Similar matches mix in additional
+independent noise. The archive stores no predicted joint poses.
+
+Use the same seed and policy when replaying a stream. If supplying
+independent noise explicitly, keep the seed as well. The address generator
+uses it separately. Increasing recurrence favors consistency of a
+repeated phrase. It cannot infer a character style missing from the
+program. Explicit grips and contacts still use the geometry solver.
+
 ### Check motion between keyframes
 
 Use `motius.coarse.swept.Motion` on the final local joint rotations
