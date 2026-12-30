@@ -28,13 +28,16 @@ from .kinematics import (
 from .program import EFFECTORS, positions
 
 
-def bind_palms(program, relations, mode="plant"):
+def bind_palms(program, relations, mode="plant", *, minimum=3):
     """Make stationary palm sockets or retain the indicated horizontal slide.
 
     Use only when the input's hand relations denote support on a flat floor.
     An arbitrary hand relation, a low hand alone or a conflicting scene socket
-    carries insufficient information to infer a support.
+    carries insufficient information to infer a support. Use minimum=1
+    for an explicitly requested impact, including a one-frame hit.
     """
+    if type(minimum) is not int or minimum < 1:
+        raise ValueError("The minimum support duration must be a positive integer")
     if mode not in {"plant", "slide"}:
         raise ValueError("Expected plant or slide")
     c = program.execute()
@@ -52,7 +55,7 @@ def bind_palms(program, relations, mode="plant"):
         f = np.arange(a, b + 1)
         wrist = tips[f, j].astype(float)
         h = wrist[:, 1]
-        if len(f) < 3 or np.quantile(h, 0.85) > 0.115 or np.median(h) < -0.05:
+        if len(f) < minimum or np.quantile(h, 0.85) > 0.115 or np.median(h) < -0.05:
             continue
         if any(v["joint"] == name and a <= v["end"] and b >= v["start"] for v in bonds):
             continue

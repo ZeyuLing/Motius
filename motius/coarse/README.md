@@ -249,6 +249,70 @@ torchrun --standalone --nproc-per-node=2 -m motius.coarse.train local/index.json
 
 Restore at the same logical local paths on each training host. The replica verifies every part and reuses existing files only after size and hash checks. Batch size is per rank. The motion bank is partitioned by shard. Each rank samples its own subset. The validation bank is held on rank zero. To exercise restart, add `--stop-at 500` to the initial command. Then repeat the command with that option replaced by `--resume large/resume.pt`. Use the same world size, bank, training options and auxiliary data.
 
+### Normalized wrist and ankle keys
+
+The `reach-v1` table has eight fields per row. Use absolute frame numbers
+at 30 fps starting at zero. The next fields are the beat name, pelvis
+position (cm), angles (degrees), left wrist, right wrist, left ankle and
+right ankle. Angles give yaw, chest pitch, relative chest twist, pelvis
+pitch, chest lean and pelvis lean in that order. Keep turns unwrapped.
+
+* A free vector gives left, up and forward in percent of the target
+  limb's length. Measure from the shoulder in the rotating chest frame
+  or from the hip socket in the pelvis frame. Limit free reach to 100%
+  by default. The shoulder origin is a neutral estimate.
+* `["!",x,z]` starts a floor contact. Give horizontal offsets in cm from
+  the pelvis at this key, rotated by its yaw. The sole uses an ankle
+  height of 7 cm. A planted hand uses a palm marker on the floor, even
+  for a single explicit frame. Automatic palm detection still requires
+  three frames.
+* `["@",x,y,z]` places the joint centre in world space in cm.
+* `"="` extends the previous contact at its original world position.
+  On a free limb it repeats the local vector. Pelvis and angles can
+  repeat too. Release with a new free pose. A hold needs an end key.
+
+```python
+from motius.coarse import anatomy
+from motius.coarse.api import compile_program
+
+# rig is the target skeleton. Raw author output contains only "rows".
+reply, changes = anatomy.parse(raw_text, repair=True)
+take = anatomy.program(reply, rig)
+# The format distinguishes the frame clock from elapsed-time tables.
+saved = dict(format="reach-v1", **reply)
+same = compile_program(saved, rig=rig)
+```
+
+Number repair is optional and returns a log. Inspect each change. It
+cannot invent a missing contact or a beat. `anatomy.measure` encodes a
+motion on a chosen clock. Pass a boolean [frames, 4] support array for
+stationary joint centres. Both edges of each contact become poses.
+Pass world joint positions as `points` for optional bend keys. Use an
+object trajectory and grips for moving sockets. Compile scene tracks
+before editing their clock. Reachability depends on the rig and all
+concurrent constraints. Compilation alone does not certify feasibility.
+
+To build a bounded table from an existing recording, use
+`capture.fit(curves, rig, beats=[(frame, label), ...])`. This adds keys
+where interpolation on the target rig misses the recording. It checks the
+pelvis, both wrists, both ankles and six unwrapped angles at every sample.
+For a measured wrist beyond the neutral shoulder estimate, the file may
+specify `"limit":false` to avoid clipping. This option never changes a
+binding. Recheck the error after changing the rig or clock.
+
+```bash
+python -m motius.coarse invert take.npz measured.json --reach-rows --position .018 --angle 4 --detail
+python -m motius.coarse compile measured.json replay.json --rig rig.json
+python -m motius.coarse refine draft.json take.npz --checkpoint ema.pt --authored --literal-wrists
+python -m motius.coarse.weak drafts.json train.npz --rig rig.json --literal-wrists
+```
+
+An input motion may contain just the named body joints. Here `--detail`
+adds bend words. It does not invent missing finger labels. `draft.json`
+contains one authored table and `drafts.json` maps keys to tables.
+Refinement obtains the rig from the checkpoint. Use that same rig JSON
+when compiling a collection of training drafts.
+
 ### Elbows and knees on the same pose clock
 
 An optional `arcs` table controls bend direction around a shoulder-to-wrist

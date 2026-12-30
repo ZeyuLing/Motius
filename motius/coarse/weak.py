@@ -14,13 +14,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .api import execution
+from .api import compile_program, execution
 from .compact import LAYOUT, rows
 from .flow import BODY_DIM, OPTIONAL, STATE, standardize
 from .objective import masked, project6
 from .pack import file_hash
 from .plane import floor_targets
-from .program import CONDITION, Program, condition
+from .program import CONDITION, condition
 from .space import change_state, moving
 
 
@@ -286,7 +286,7 @@ def consistency(
     return total, torch.stack([total, point, speed, axis, prior, *details]).detach()
 
 
-if __name__ == "__main__":
+def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("programs", type=Path)
     parser.add_argument("output", type=Path)
@@ -294,7 +294,7 @@ if __name__ == "__main__":
     parser.add_argument("--hip-drop", type=float, default=0.0)
     parser.add_argument("--literal-wrists", action="store_true")
     parser.add_argument(
-        "--rig", type=Path, help="Rig JSON when the source includes flat palm supports"
+        "--rig", type=Path, help="Rig JSON for reach-v1 programs and flat palm supports"
     )
     args = parser.parse_args()
     from .kinematics import Rig
@@ -305,9 +305,13 @@ if __name__ == "__main__":
         samples = json.load(f)
     keys = json.loads(args.keys.read_text()) if args.keys else sorted(samples)
     collect(
-        ((k, Program.from_dict(samples[k])) for k in keys),
+        ((k, compile_program(samples[k], rig=rig)) for k in keys),
         args.output,
         args.hip_drop,
         rig=rig,
         literal=args.literal_wrists,
     )
+
+
+if __name__ == "__main__":
+    cli()

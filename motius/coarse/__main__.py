@@ -32,7 +32,13 @@ def cli():
     a.add_argument("source", type=Path)
     a.add_argument("output", type=Path)
     a.add_argument("--detail", action="store_true")
-    a.add_argument(
+    table = a.add_mutually_exclusive_group()
+    table.add_argument(
+        "--reach-rows",
+        action="store_true",
+        help="Normalized pose keys with error checks. Add --detail for bend directions.",
+    )
+    table.add_argument(
         "--rows",
         action="store_true",
         help="Write whole poses with bounded per-frame replay error",
@@ -40,12 +46,12 @@ def cli():
     a.add_argument(
         "--position",
         type=float,
-        help="World distance bound in metres with --rows (default .018)",
+        help="World distance bound in metres for either row format (default .018)",
     )
     a.add_argument(
         "--angle",
         type=float,
-        help="Per-channel angular bound in degrees with --rows (default 4)",
+        help="Per-channel angular bound in degrees for either row format (default 4)",
     )
     a.add_argument("--stride", type=int, default=5)
     a.add_argument("--tolerance", type=float, default=0.026)
@@ -87,6 +93,7 @@ def cli():
         help="JSON list of rigid prop tracks with grip intervals",
     )
     a.add_argument("--frames", type=int)
+    a.add_argument("--rig", type=Path, help="Target Rig JSON for reach-v1 programs")
     a.add_argument(
         "--settle", action="store_true", help="Stabilize free, low-speed ankle tracks"
     )
@@ -179,10 +186,11 @@ def cli():
     a.add_argument("--bvh", type=Path, help="Also export a BVH")
     opt = parser.parse_args()
     if opt.action == "invert":
-        if opt.rows:
+        if opt.rows or opt.reach_rows:
             data = read_motion(
                 opt.source,
-                as_rows=True,
+                as_rows=opt.rows,
+                as_reach=opt.reach_rows,
                 detail=opt.detail,
                 events=opt.events,
                 position=0.018 if opt.position is None else opt.position,
@@ -196,7 +204,7 @@ def cli():
             print(f"poses={len(data['rows'])}")
             return
         if opt.position is not None or opt.angle is not None:
-            parser.error("--position and --angle require --rows")
+            parser.error("--position and --angle require --rows or --reach-rows")
         p = read_motion(
             opt.source,
             stride=opt.stride,
@@ -219,15 +227,26 @@ def cli():
             frames=opt.frames,
         )
     else:
+        target = None
+        if opt.action == "refine":
+            from .sample import Sampler
+
+            load_opts = {"hand_head": opt.hand_head} if opt.hand_head else {}
+            sampler = Sampler.load(opt.checkpoint, opt.device, **load_opts)
+            target = sampler.rig
+        elif opt.rig:
+            from .kinematics import Rig
+
+            target = Rig(**json.loads(opt.rig.read_text()))
         p = load_program(
             opt.source,
+            rig=target,
             repair=getattr(opt, "repair_array", False),
             palms=getattr(opt, "palm_support", None),
         )
         if opt.objects:
             p = scene(p, json.loads(opt.objects.read_text()))
         if opt.action == "refine":
-            from .sample import Sampler
             from .stance import StanceMap
             from .turns import TurnPrior
 
@@ -235,9 +254,8 @@ def cli():
             stance = StanceMap.load(opt.stance) if opt.stance else None
 
             prior = TurnPrior.load(opt.turn_prior) if opt.turn_prior else None
-            load_opts = {"hand_head": opt.hand_head} if opt.hand_head else {}
             anim = refine(
-                Sampler.load(opt.checkpoint, opt.device, **load_opts),
+                sampler,
                 p,
                 authored=opt.authored,
                 hip_drop=opt.hip_drop,

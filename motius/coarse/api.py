@@ -48,18 +48,28 @@ def parse_json(source, *, repair=False):
         return data, pos
 
 
-def load_program(path, *, repair=False, palms=None):
+def load_program(path, *, repair=False, palms=None, rig=None):
     """Read either a compiled program or independent JSON tracks."""
     data, offset = parse_json(Path(path).read_text(), repair=repair)
     if offset is not None:
         warnings.warn(
             f"Inserted one missing ] at character {offset} in {path}", stacklevel=2
         )
-    return compile_program(data, palms=palms)
+    return compile_program(data, palms=palms, rig=rig)
 
 
-def compile_program(data, *, palms=None):
+def compile_program(data, *, palms=None, rig=None):
     """Decode tracks or an already compiled program, preserving scene bindings."""
+    if not isinstance(data, dict):
+        raise TypeError("Expected a JSON program object")
+    if data.get("format") == "reach-v1":
+        from .anatomy import program
+
+        if rig is None or palms is not None:
+            raise ValueError(
+                "Reach rows need a target rig and declare their own supports"
+            )
+        return program(data, rig)
     if "rows" in data:
         if "blend" in data or (
             isinstance(data["rows"], list)
@@ -101,6 +111,7 @@ def invert(
     detail=False,
     events=(),
     as_rows=False,
+    as_reach=False,
     position=0.018,
     angle=4.0,
 ):
@@ -110,7 +121,8 @@ def invert(
     the 24 named body joints and their parent relationships are available.
     Event indices refer to the 30 Hz output timeline. Set as_rows to return
     keyframe JSON data using position and angle limits instead of a Program.
-    The bounds concern the resampled 30 Hz motion.
+    Set as_reach instead for normalized keys. In that mode detail requests
+    elbow and knee directions. The bounds concern the resampled 30 Hz motion.
     """
     parents = np.asarray(parents)
     root = np.asarray(root, dtype=np.float32)
@@ -153,7 +165,31 @@ def invert(
         root = np.stack([np.interp(grid, np.arange(n), r) for r in root.T], 1).astype(
             np.float32
         )
-    raw = observed(to_global(local, PARENT), root, offsets[order])
+    world = to_global(local, PARENT)
+    raw = observed(world, root, offsets[order])
+    if as_reach:
+        if as_rows:
+            raise ValueError("Select a single pose format")
+        from types import SimpleNamespace
+
+        from .capture import fit
+        from .kinematics import BODY73, fk
+
+        spec = SimpleNamespace(body=offsets[order])
+        points = None
+        if detail:
+            # The arc encoder reads only the named body joints. Extra joints
+            # need not be animated or present in a captured skeleton.
+            points = np.zeros((len(root), 73, 3), dtype=float)
+            points[:, BODY73] = fk(world, spec.body, root)
+        return fit(
+            raw,
+            spec,
+            beats=[(i, str(i)) for i in events],
+            position=position,
+            angle=angle,
+            points=points,
+        )
     if as_rows:
         from .keyframes import encode_bounded
 
