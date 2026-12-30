@@ -302,6 +302,28 @@ class Animation:
         )
 
 
+def preflight(program, rig, *, floor=True, hip_drop=0.0, literal=False, stance=None):
+    """Return the proposed pelvis and free-limb fit without running the model.
+
+    The same fit is used by refine(..., reach_budget=metres). All diagnostics
+    are distances in metres. Reject large changes or edit the program before
+    sampling when the required travel changes the intended action.
+    """
+    from .envelope import fit
+
+    world = execution(
+        program,
+        rig,
+        authored=True,
+        hip_drop=hip_drop,
+        literal=literal,
+        stance=stance,
+        floor=floor,
+        level=False,
+    )[0]
+    return fit(program, world, rig, floor=floor)
+
+
 def execution(
     program,
     rig=None,
@@ -312,16 +334,19 @@ def execution(
     stance=None,
     floor=True,
     level=None,
+    reach_budget=None,
 ):
     """Return world controls, sampling controls and the inverse root rotation.
 
     Every producer of author supervision uses the same function as inference.
     The inverse affects playback only and never becomes a learned input.
+    Setting reach_budget selects authored coordinates and bounds the extra
+    pelvis displacement during reach fitting. The default skips this step.
     """
     on_plane = (
         floor.active(program.frames, program) if isinstance(floor, Ground) else None
     )
-    if any(b.get("palm_support") for b in program.bindings):
+    if reach_budget is not None or any(b.get("palm_support") for b in program.bindings):
         authored = True
     if (hip_drop or literal) and not authored:
         raise ValueError(
@@ -346,6 +371,10 @@ def execution(
 
         world, actor = constraints(program)
         c = stance.apply(c, rig, pinned=(world | actor).any(1))
+    if reach_budget is not None:
+        from .envelope import fit
+
+        c = fit(program, c, rig, floor=floor).within(reach_budget)
     normalize = authored if level is None else level
     if normalize:
         staged, inverse = level_for_sampling(c)
@@ -370,9 +399,31 @@ def refine(
     reach=False,
     turn_prior=None,
     support_repair=0.0,
+    reach_budget=None,
+    free_clearance=None,
     **sampling,
 ):
     """The only learned condition is computed from the executable tracks."""
+    if free_clearance is not None:
+        if (
+            isinstance(free_clearance, (bool, np.bool_))
+            or not isinstance(free_clearance, (int, float, np.integer, np.floating))
+            or not np.isfinite(free_clearance)
+            or free_clearance < 0
+        ):
+            raise ValueError("Expected a nonnegative floor clearance budget in metres")
+        shapes = {
+            "box",
+            "half_extents",
+            "cylinder_radius",
+            "head_radius",
+            "shaft_length",
+            "box_size",
+            "size",
+            "radius",
+        }
+        if any(shapes.intersection(b) for b in program.bindings) or program.arcs:
+            raise ValueError("Free clearance cannot replace the prop or arc solver")
     c, staged, inverse = execution(
         program,
         sampler.rig,
@@ -382,6 +433,7 @@ def refine(
         stance=stance,
         floor=floor,
         level=level,
+        reach_budget=reach_budget,
     )
     if getattr(sampler, "reference", None) is None:
         ref = raw = sampler.generate(staged, **sampling)
@@ -411,6 +463,22 @@ def refine(
 
         apply_unbound(
             result, raw, sampler.fingers.joints, sampler.rig, program, fingers, floor
+        )
+    if free_clearance is not None and floor:
+        from .program import CORE, CORE_TRACKS
+        from .repair import clear_free
+
+        result = clear_free(
+            result,
+            sampler.rig,
+            free_clearance,
+            active=floor.active(program.frames, program)
+            if isinstance(floor, Ground)
+            else None,
+            smooth=not fingers
+            and not np.any(c[:, CORE:])
+            and set(program.tracks).issubset(CORE_TRACKS),
+            strict=strict,
         )
     return Animation(
         program,

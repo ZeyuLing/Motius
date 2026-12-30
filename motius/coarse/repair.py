@@ -415,3 +415,107 @@ def repair_support(pose, rig, limit, *, strict=False):
                 "Support or floor violation after the extra root correction"
             )
     return best
+
+
+def _translation(y, required, support, visible, limit):
+    """Vertical correction bounded by the nearest locked sample and a reach budget."""
+    height = y[..., 1]
+    radius = 8
+    mark = np.min(height, axis=-1)
+    bad = visible & (mark < -0.0001)
+    if not bad.any():
+        return None
+    low = np.where(bad, 0.00025 - mark, 0.0)
+    near = distance_transform_edt(~bad) <= radius
+    allow = near & visible & ~(required | support).any(1)
+    high = allow * min(limit, float(low.max()) + 1.0e-9)
+    if np.any(high < low):
+        return None
+    n = len(low)
+    d = low.copy()
+    rho = 6.0
+    band = np.zeros((4, n))
+    band[0] = 1.0 + rho
+    rhs = np.zeros(n)
+    # A common vertical displacement can only affect the mean vertical jerk.
+    # The rotational contribution and individual limb offsets are invariant.
+    scale = 3.0
+    coeff = [-1.0, 3.0, -3.0, 1.0]
+    if n > 3:
+        m = n - 3
+        mean = height[:, BODY73].mean(1)
+        jerk = np.diff(mean, n=3)
+        for i, v in enumerate(coeff):
+            rhs[i : i + m] -= v * scale * jerk
+            for order, u in enumerate(coeff[i:]):
+                band[order, i : i + m] += v * u * scale
+    factor = cholesky_banded(band[: min(4, n)], lower=True, check_finite=False)
+    u = np.zeros(n)
+    for k in range(340):
+        before = d
+        mid = cho_solve_banded((factor, True), rhs + rho * (d - u), check_finite=False)
+        d = np.clip(mid + u, low, high)
+        u += mid - d
+        if k % 10 == 9 and max(np.max(abs(d - mid)), np.max(abs(d - before))) < 5.0e-8:
+            break
+    return d
+
+
+def clear_free(pose, rig, limit, *, active=None, smooth=True, strict=False):
+    """Resolve small intrusions during a free interval between contacts.
+
+    Additional vertical travel is limited in metres. Freeze the root at
+    every world, actor or inferred contact. Use only the translation if a
+    finite platform, extra pose controls or locked digits are present.
+    Call after solving explicit contacts, without any external collider.
+    """
+    if (
+        isinstance(limit, (bool, np.bool_))
+        or not isinstance(limit, (int, float, np.integer, np.floating))
+        or not np.isfinite(limit)
+        or limit < 0
+    ):
+        raise ValueError("Expected a nonnegative floor clearance budget in metres")
+    n = len(pose.root)
+    if active is None:
+        active = np.ones(n, bool)
+    if (
+        not isinstance(active, np.ndarray)
+        or active.shape != (n,)
+        or active.dtype != bool
+    ):
+        raise ValueError("Expected one ground flag per frame")
+    if not np.any(active):
+        return pose
+    y = rig.positions(pose.local.astype(float), pose.root.astype(float))
+    if not np.isfinite(y).all():
+        raise ValueError("Nonfinite pose")
+    if np.min(y[active, :, 1]) >= -0.0001:
+        return pose
+    move = _translation(y, pose.required, pose.support, active, limit)
+    # FK of a level wrist can cross zero by a fraction of a micrometre.
+    # Only unbound frames move. Keep the original contact diagnostic and
+    # exclude genuine collider conflicts, even when strict=False.
+    if (
+        move is not None
+        and not pose.surface_hits
+        and 0.0 <= pose.grip_penetration <= 1.0e-6
+    ):
+        root = pose.root.copy()
+        root[:, 1] += move
+        z = y + (root - pose.root)[:, None]
+        if (
+            np.min(z[active, :, 1]) >= -0.0001
+            and np.max(root[:, 1] - pose.root[:, 1]) <= limit + 1.0e-7
+        ):
+            out = replace(
+                pose, root=root, residual=norm(z[:, BODY73[TIPS]] - pose.goals)
+            )
+            if smooth and active.all():
+                out = _smooth(pose, out, rig, span=3, angle=0.03)
+            return out
+    if strict:
+        raise ValueError(
+            "Ground violation cannot be cleared within the free frames and travel budget"
+        )
+    return pose
