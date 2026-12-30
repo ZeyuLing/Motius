@@ -1013,7 +1013,7 @@ Pass `--mode cached --window 128 --overlap 48 --steps 2 --recurrence 0.989 --noi
 to couple noise on remote returns of the same coarse movement. In Python
 use the same arguments with underscores in `Sampler.generate` or
 `Sampler.stream`. The default memory is `recent`. A recurrence of zero
-disables both policies.
+disables noise sharing and window alignment.
 
 For each new frame, the archive quantizes standardized controls at the
 current frame and 4 and 12 frames in the past. It searches up to 48
@@ -1023,6 +1023,18 @@ regenerate an address after it leaves the ring. The address is unavailable
 for the next window minus one frame, so overlapping windows retain
 independent noise within each window. Similar matches mix in additional
 independent noise. The archive stores no predicted joint poses.
+
+With `--mode cached --noise-memory aligned` and the same nonzero
+recurrence, the sampler also shifts window boundaries when a phrase
+returns at a different time. A consensus of at least 28 of the last 48
+addresses can shorten the next stride. An address reused within two
+windows abstains on that occurrence and its next match. This avoids
+using a held pose as a timing cue. The sampler reads no future window,
+retains the same 24-frame blend and never revises committed frames.
+Window positions can change, so streaming clients should concatenate
+the returned blocks without assuming a fixed block size. These counts
+assume a 128-frame window and 48 frames of overlap. Custom schedules
+require at least four frames of overlap and at most half a window.
 
 Use the same seed and policy when replaying a stream. If supplying
 independent noise explicitly, keep the seed as well. The address generator

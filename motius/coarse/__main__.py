@@ -111,7 +111,7 @@ def cli():
     a.add_argument("--overlap", type=int, default=48)
     a.add_argument(
         "--noise-memory",
-        choices=["recent", "archive"],
+        choices=["recent", "archive", "aligned"],
         default="recent",
         help="Select the noise coupling rule when recurrence is enabled",
     )

@@ -7,7 +7,7 @@ row of a contiguous sampling window. No model outputs are stored here.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from hashlib import blake2b
 from numbers import Integral
 
@@ -108,7 +108,8 @@ class Archive(Recurrence):
         return keys, mix * np.float32(np.sqrt(self.strength))
 
     @torch.no_grad()
-    def apply(self, controls, noise):
+    def apply(self, controls, noise, *, addresses=None):
+        """Couple new noise. Optionally append the causal addresses in frame order."""
         if (
             controls.ndim != 2
             or noise.ndim != 2
@@ -130,6 +131,8 @@ class Archive(Recurrence):
         for i in range(0, len(obs), self.window):
             sl = slice(i, i + self.window)
             keys, mix = self._plan(obs[sl])
+            if addresses is not None:
+                addresses.extend(keys)
             buf = np.empty((len(keys), noise.shape[1]), np.float32)
             for j, address in enumerate(keys):
                 gen = np.random.Generator(np.random.Philox(key=address))
@@ -138,3 +141,74 @@ class Archive(Recurrence):
             t = torch.as_tensor(mix[:, None], device=noise.device)
             out[sl] = t * a + (1.0 - t.square()).clamp_min(0.0).sqrt() * noise[sl]
         return out
+
+
+class WindowAlignment:
+    """Keep returns on the original sampling grid, using only consumed addresses.
+
+    The most recent overlap votes for a phase modulo the ordinary stride.
+    A strong consensus may shorten the next stride to line up a repeated
+    phrase. Discard evidence from short cycles, including the first return
+    after such a cycle. The past never moves and the commit lag is unchanged.
+    """
+
+    def __init__(self, window, overlap):
+        if (
+            not isinstance(window, Integral)
+            or not isinstance(overlap, Integral)
+            or overlap < 4
+            or window < 2 * overlap
+        ):
+            raise ValueError("Alignment requires 4 <= overlap <= window / 2")
+        self.window = int(window)
+        self.stride = int(window - overlap)
+        self.capacity = 48 * self.window
+        self.minimum = (self.stride + 2) // 3
+        self.threshold = (int(overlap) * 7 + 11) // 12
+        self.recent = deque(maxlen=int(overlap))
+        self.entries = deque()
+        self.last = {}
+        self.pos = 0
+        self.start = 0
+
+    def advance(self, addresses):
+        """Ingest only new addresses of a full window and return the next start."""
+        if not len(addresses) or self.pos + len(addresses) != self.start + self.window:
+            raise ValueError("Expected the rest of one full window")
+        for key in addresses:
+            t = self.pos
+            if self.entries and self.entries[0][0] < t - self.capacity:
+                stamp, expired = self.entries.popleft()
+                if self.last[expired][0] == stamp:
+                    del self.last[expired]
+            ref = self.last.get(key)
+            vote = None
+            ambiguous = False
+            phase = self.start % self.stride
+            if ref is not None:
+                lag = t - ref[0]
+                if lag < self.window:
+                    raise ValueError("Duplicate address in one sampling window")
+                phase = (ref[1] + lag) % self.stride
+                ambiguous = lag < 2 * self.window
+                if not ambiguous and not ref[2]:
+                    vote = phase
+            self.recent.append(vote)
+            self.last[key] = (t, phase, ambiguous)
+            self.entries.append((t, key))
+            self.pos += 1
+
+        step = self.stride
+        votes = Counter(x for x in self.recent if x is not None)
+        if votes:
+            phase, count = votes.most_common(1)[0]
+            if count >= self.threshold:
+                proposed = self.stride - (self.start - phase) % self.stride
+                # Approach a very short correction over two hops.
+                step = (
+                    proposed
+                    if proposed >= self.minimum
+                    else max(self.minimum, (self.stride + proposed) // 2)
+                )
+        self.start += step
+        return self.start

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from .archive import Archive, WindowAlignment
 from .fingers import FingerFilter
 from .flow import BODY_DIM, STATE, Config, MotionFlow, context, standardize
 from .kinematics import Rig
@@ -65,7 +66,7 @@ def packet(net, c, valid, noise, steps, prev, delay, pool=None):
     return z
 
 
-def continuation(net, c, valid, noise, steps, previous, overlap, delay):
+def continuation(net, c, valid, noise, steps, previous, overlap, delay, *, carry=None):
     """Carry predicted endpoints at *each* noise level into the next window.
 
     Committed frames follow their original noisy path. This avoids training
@@ -77,6 +78,8 @@ def continuation(net, c, valid, noise, steps, previous, overlap, delay):
     fixed = overlap - delay
     blend = torch.linspace(0.0, 1.0, delay + 2, device=noise.device)[1:-1]
     blend = (blend * blend * (3 - 2 * blend))[None, :, None]
+    if carry is None:
+        carry = overlap
     next_cache = []
     z = noise
     for k in range(steps):
@@ -87,8 +90,8 @@ def continuation(net, c, valid, noise, steps, previous, overlap, delay):
             clean[:, fixed:overlap] = old[:, fixed:].lerp(
                 clean[:, fixed:overlap], blend
             )
-        if overlap:
-            next_cache.append(clean[:, -overlap:].clone())
+        if carry:
+            next_cache.append(clean[:, -carry:].clone())
         z = z.lerp(clean, 1 / (steps - k))
     return z, next_cache or None
 
@@ -105,6 +108,8 @@ def solve(
     mode="joint",
     pool=None,
     limit=4096,
+    *,
+    addresses=None,
 ):
     """Time-weighted velocity v=(x1-z)/(1-t), using Euler away from t=1."""
     if (
@@ -123,6 +128,11 @@ def solve(
     pool = context(c, valid) if pool is None else pool
     n = c.shape[1]
     known = torch.zeros_like(valid)
+    alignment = None
+    if addresses is not None:
+        if mode != "cached" or len(noise) != 1 or len(addresses) != n:
+            raise ValueError("Aligned noise memory requires a single cached timeline")
+        alignment = WindowAlignment(window, overlap)
     if n <= window:
         z = noise
         for k in range(steps):
@@ -137,26 +147,42 @@ def solve(
         z = noise.clone()
         cache = None
         delay = overlap // 2 if mode != "history" else 0
-        for a in range(0, n, window - overlap):
-            if a > 0 and a + overlap >= n:
-                break
-            s = slice(a, min(a + window, n))
+        a, shared = 0, 0
+        while True:
+            end = min(a + window, n)
+            s = slice(a, end)
             if mode == "cached":
+                carry = overlap
+                if alignment is not None and end < n:
+                    carry = end - alignment.advance(addresses[a + shared : end])
                 z[:, s], cache = continuation(
-                    net, c[:, s], valid[:, s], noise[:, s], steps, cache, overlap, delay
+                    net,
+                    c[:, s],
+                    valid[:, s],
+                    noise[:, s],
+                    steps,
+                    cache,
+                    shared,
+                    delay,
+                    carry=carry,
                 )
-                continue
-            previous = z[:, a : a + overlap] if a and overlap else None
-            z[:, s] = packet(
-                net,
-                c[:, s],
-                valid[:, s],
-                noise[:, s],
-                steps,
-                previous,
-                delay,
-                None if mode == "buffered" else pool,
-            )
+                shared = carry
+            else:
+                previous = z[:, a : a + overlap] if a and overlap else None
+                z[:, s] = packet(
+                    net,
+                    c[:, s],
+                    valid[:, s],
+                    noise[:, s],
+                    steps,
+                    previous,
+                    delay,
+                    None if mode == "buffered" else pool,
+                )
+                shared = overlap
+            if end == n:
+                break
+            a = end - shared
         return z
 
     # Blend endpoints before every ODE step. The noise and current state for
@@ -231,13 +257,11 @@ class Sampler:
         return cls(net.to(device).eval(), stats, rig, fingers, reference)
 
     def _memory(self, policy, window, seed, strength):
-        if policy not in ("recent", "archive"):
-            raise ValueError("Expected recent or archive noise memory")
+        if policy not in ("recent", "archive", "aligned"):
+            raise ValueError("Expected recent, archive or aligned noise memory")
         if not strength:
             return None
-        if policy == "archive":
-            from .archive import Archive
-
+        if policy in ("archive", "aligned"):
             return Archive(
                 window, seed=seed, patch=self.net.cfg.patch, strength=strength
             )
@@ -284,7 +308,11 @@ class Sampler:
         c, basis = moving(c, self.net.cfg.moving_frames)
         c = standardize(c, self.stats)
         cache = self._memory(noise_memory, kwargs.get("window", 128), seed, recurrence)
-        if cache is not None:
+        if cache is not None and noise_memory == "aligned":
+            addresses = []
+            z = cache.apply(c[0], z[0], addresses=addresses)[None]
+            kwargs["addresses"] = addresses
+        elif cache is not None:
             z = cache.apply(c[0], z[0])[None]
         net = self.net
         if paired and self.reference is not None:
@@ -334,7 +362,8 @@ class Sampler:
         With recurrence enabled, supply the independent draws before coupling.
         Values in (0,1] correlate only remote, similar control phrases.
         noise_memory="archive" couples distant returns through addresses
-        computed from the controls and seed. The default is "recent".
+        computed from the controls and seed. In cached mode, "aligned" also
+        adjusts the window stride at repeats. The default is "recent".
         With a finger readout the next block must supply an additional seven
         poses for the last frames of the current block, except at end of input.
         """
@@ -362,6 +391,12 @@ class Sampler:
         device = self.stats["cm"].device
         generator = torch.Generator(device=device).manual_seed(seed)
         memory = self._memory(noise_memory, window, seed, recurrence)
+        alignment = None
+        if memory is not None and noise_memory == "aligned":
+            if mode != "cached":
+                raise ValueError("Aligned noise memory requires cached mode")
+            alignment = WindowAlignment(window, overlap)
+        shared = 0
         blocks = iter(chunks)
         delay = overlap // 2
         buf = np.empty((window + 2, WIDTH), np.float32)
@@ -388,14 +423,14 @@ class Sampler:
                 raise ValueError("Empty timeline")
             left = int(index == 0)
             length = min(count, window)
-            first = 0 if not index else overlap - delay
+            first = 0 if not index else shared - delay
             last = length if end else length - delay
             obs = condition(buf[left : count + 1])[1 - left : 1 - left + length]
             with torch.no_grad():
                 c = torch.as_tensor(obs, device=device).unsqueeze(0)
                 c, basis = moving(c, self.net.cfg.moving_frames)
                 c = standardize(c, self.stats)
-                start = overlap if index else 0
+                start = shared
                 fresh = length - start
                 if noise is not None:
                     z = torch.as_tensor(
@@ -405,14 +440,19 @@ class Sampler:
                         raise ValueError("Expected a noise value for each frame")
                 else:
                     z = torch.randn(1, fresh, STATE, device=device, generator=generator)
-                if memory is not None:
+                carry = overlap
+                if alignment is not None and not end:
+                    addresses = []
+                    z = memory.apply(c[0, start:], z[0], addresses=addresses)[None]
+                    carry = index + length - alignment.advance(addresses)
+                elif memory is not None:
                     z = memory.apply(c[0, start:], z[0])[None]
                 if prior is not None:
                     z = torch.cat([prior, z], 1)
                 valid = torch.ones_like(c[..., 0], dtype=torch.bool)
                 if mode == "cached":
                     out, cache = continuation(
-                        self.net, c, valid, z, steps, cache, overlap, delay
+                        self.net, c, valid, z, steps, cache, shared, delay, carry=carry
                     )
                 else:
                     out = packet(self.net, c, valid, z, steps, prev, delay)
@@ -422,10 +462,10 @@ class Sampler:
                 pose = self.rig.decode(
                     local[0, first:last].cpu().numpy(), buf[1 + first : 1 + last, 3]
                 )
-                if overlap:
+                if carry:
                     if mode == "buffered":
-                        prev = out[:, -overlap:].clone()
-                    prior = z[:, -overlap:].clone()
+                        prev = out[:, -carry:].clone()
+                    prior = z[:, -carry:].clone()
             total += len(pose)
             yield pose
             if end:
@@ -434,7 +474,8 @@ class Sampler:
                 ):
                     raise ValueError("Incorrect frame count")
                 return
-            advance = window - overlap
+            shared = carry
+            advance = window - shared
             buf[: count + 1 - advance] = buf[advance : count + 1].copy()
             count -= advance
             index += advance
