@@ -128,6 +128,15 @@ def excess(curves, rig: Rig):
     return norm(positions(curves)[:, 2:] - origin) - reach
 
 
+def _trunk_alignment(program):
+    """Lowest cosine between the two segment axes over the played motion."""
+    time = np.arange(program.frames)
+    v = program.render_tracks(time).astype(float)
+    pelvis = trunk(v[:, 3], v[:, 6], v[:, 8])
+    chest = trunk(v[:, 3] + v[:, 5], v[:, 4], v[:, 7])
+    return np.min(np.sum(pelvis[:, :, 2] * chest[:, :, 2], axis=1))
+
+
 def reconcile_trunk(program: Program, max_pitch=65.0, max_roll=50.0):
     """Carry an unwrapped chest turn into the pelvis if it crosses a limit.
 
@@ -155,7 +164,39 @@ def reconcile_trunk(program: Program, max_pitch=65.0, max_roll=50.0):
         v[:, lower] = v[:, upper] - np.clip(
             delta, -np.radians(limit), np.radians(limit)
         )
-    return replace(base, values=v) if changed else program
+    if not changed:
+        return program
+
+    # Pitch, lean and twist can change charts together during inversion.
+    # Check the played axes (including the interior of a sparse full turn)
+    # before filling in a turn on the pelvis. A constant tilt is a common
+    # missing channel. With animated tilt, require strong opposition.
+    alignment = _trunk_alignment(base)
+    animated = np.any(np.ptp(base.values[:, [6, 8]], axis=0) > 1.0e-6)
+    if alignment >= (-0.5 if animated else np.cos(np.radians(95.0))):
+        return program
+    candidate = replace(base, values=v)
+    # Interpolating the chest and hip separately can overshoot a bound
+    # between corrected keys. Resample only in that case, and keep any
+    # unrelated independent tracks, named events and bindings intact.
+    if len(base.times) != base.frames:
+        time = np.arange(base.frames)
+        dense = candidate._base_tracks(time)
+        clipped = False
+        for upper, lower, limit in ((4, 6, max_pitch), (7, 8, max_roll)):
+            if np.array_equal(v[:, lower], base.values[:, lower]):
+                continue
+            gap = dense[:, upper] - dense[:, lower]
+            bound = np.radians(limit)
+            if (abs(gap) > bound + 1.0e-6).any():
+                clipped = True
+                dense[:, lower] = dense[:, upper] - np.clip(gap, -bound, bound)
+        if clipped:
+            tilt = np.column_stack((time, dense[:, 6:9])).tolist()
+            candidate = replace(candidate, tracks={**candidate.tracks, "tilt": tilt})
+    if _trunk_alignment(candidate) <= alignment + 1.0e-6:
+        return program
+    return candidate
 
 
 def prepare_draft(
