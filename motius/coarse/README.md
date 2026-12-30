@@ -1144,8 +1144,15 @@ pair or an extra field at the end of the clip. The third revision also
 accepts ASCII letter case variants of single English integer words in
 numeric pose cells. For example, bare `Fifty` and `fifty` both mean 50.
 The edit record retains the spelling and character offset. Quoted text
-stays unchanged. The recipe records `recover_rows=3` to distinguish
-this grammar from earlier versions.
+stays unchanged. The fourth revision also handles a single empty ankle string before a
+step. A previous row must specify both ankles at the same height. The
+other ankle must repeat throughout this row and the two following rows.
+The moving ankle must then rise and return to its original height, with
+both poses given explicitly. In that context the empty slot becomes
+`=`, with the three witness rows recorded in the edit log. This
+convention makes no change to elapsed time or contact spans. Other
+empty strings in coordinate fields are still invalid. The recipe
+records `recover_rows=4` to distinguish these grammar versions.
 
 Clock values, contact spans, object tracks and labels do not participate
 in this repair. A request for a missing closing bracket uses the separate

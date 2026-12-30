@@ -143,6 +143,47 @@ def _ankle_repeat(row, j, following):
     return None
 
 
+def _before_step(rows, j):
+    """Read an empty ankle as a hold only immediately before a witnessed step."""
+    if j == 0 or j + 2 >= len(rows):
+        return None
+    previous, current, swing, land = rows[j - 1 : j + 3]
+    if not all(
+        isinstance(v, list) and len(v) == 8 for v in (previous, current, swing, land)
+    ):
+        return None
+
+    def point(v):
+        return (
+            isinstance(v, list)
+            and len(v) == 3
+            and all(type(n) in (int, float) for n in v)
+        )
+
+    for foot, other in ((6, 7), (7, 6)):
+        if current[foot] != "" or not all(
+            v[other] == "=" for v in (current, swing, land)
+        ):
+            continue
+        start, lift, stop = previous[foot], swing[foot], land[foot]
+        if not all(map(point, [start, previous[other], lift, stop])):
+            continue
+        # A hold at the earlier coordinate is a grammar convention. Do not
+        # infer height, stride or the side of a step from a label.
+        if start[1] == previous[other][1] == stop[1] < lift[1]:
+            corrected = current.copy()
+            corrected[foot] = "="
+            return corrected, {
+                "action": "hold_before_step",
+                "row": j,
+                "column": foot,
+                "previous": j - 1,
+                "swing": j + 1,
+                "landing": j + 2,
+            }
+    return None
+
+
 def _expand(row, j, following=None):
     if not isinstance(row, list):
         raise TypeError(f"Invalid pose row {j}")
@@ -192,7 +233,9 @@ def recover(text, *, repair_array=False):
     following four literal vectors can cover both ankles. An explicit empty
     ninth column can be dropped. Two ankle repeats can be collapsed when
     the next row confirms the same three-vector and repeat pattern.
-    Malformed coordinates still raise.
+    An empty ankle string can also repeat just before a step whose
+    rise, landing and opposite support are explicit. Other malformed
+    coordinates still raise.
     """
     edits = []
     try:
@@ -205,7 +248,8 @@ def recover(text, *, repair_array=False):
     updated = []
     for i, row in enumerate(data["rows"]):
         following = data["rows"][i + 1] if i + 1 < len(data["rows"]) else None
-        row, fix = _expand(row, i, following)
+        recovered = _before_step(data["rows"], i)
+        row, fix = recovered if recovered is not None else _expand(row, i, following)
         if fix is not None:
             edits.append(fix)
         updated.append(row)
