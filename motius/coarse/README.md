@@ -1212,6 +1212,56 @@ Keep the unmodified reply, the edit list and the normalized text.
 This is a separate processing step. It leaves existing recovery
 versions and their recorded input digests unchanged.
 
+## Extract and edit a recorded trajectory
+
+The reference compiler consumes a measured core trajectory and a short list
+of named poses. Each pair in the list contains an absolute zero-based frame
+and a label. A writer can select the poses from a numerical motion summary
+without predicting the floating-point coordinates. The compiler looks up
+the selected poses once. Save the expanded program to play it independently.
+
+```python
+import json
+from motius.coarse import reference
+from motius.coarse.program import condition
+
+# curves is a [T, 21] or [T, 63] observation at 30 Hz, with T > 15.
+keys = [[0, "ready"], [14, "strike"], [len(curves) - 1, "recover"]]
+rows = reference.materialize(curves, keys, bounds=(0.04, 8.0))
+document = reference.compact(rows)
+executable = reference.program(json.loads(json.dumps(document)))
+controls = condition(executable.execute())  # [T, 83], optional 42 channels zero
+
+# Double the time to strike and preserve the subsequent recovery interval.
+slower = reference.change_beat(document, 1, elapsed=28)
+edited = reference.program(slower)
+```
+
+The first and last frames are required. Without `bounds`, the output contains
+only the sampled poses. With bounds, extra poses have empty labels. The
+example checks the hip and four extremities in world metres and each of the
+six unwrapped torso angles in degrees at every original frame. Bounds apply
+before editing, retargeting, sampling or contact projection. Preserve any
+authored scene or binding separately when extracting a core table.
+
+`compact` works on the default one-decimal grid. Its optional ninth field
+contains the passing poses since the previous named beat. It uses a local
+frame offset and integer corrections in millimetres and tenths of a degree.
+`reference.expand(document)` restores the ordinary eight-field rows.
+`depth=0` previews just the named poses. A preview can exceed the error
+bounds, especially during turns. Changing a single beat keeps the other
+named poses intact. The editor resizes its incoming interval and rejects
+edits that would merge two passing poses.
+
+An optional call to `reference.smooth(curves, document)` before editing
+selects a blend of shape-preserving and natural cubic interpolation for
+each track. It compares the candidate with the measured trajectory at
+extraction time. The seven digits in `blend` refer to the hip, two torso
+tracks, two wrists and two ankles, in that order. A digit gives the natural
+spline weight in quarters. Use `reference.program` for playback. The flow
+receives only the executed curves. Pose names, interpolation choices and
+the measurement stay outside the network.
+
 ## Refining a hand support edit
 
 Use `motius.coarse.ledge` on a 30 Hz Vicon73 take after posing the
