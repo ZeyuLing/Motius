@@ -750,6 +750,10 @@ def project(
         from .repair import repair_support
 
         output = repair_support(output, rig, support_repair, strict=strict)
+    if guard and not frozen_upper and program is not None and program.arcs:
+        from .arcs import apply
+
+        output = apply(output, curves, program, rig, floor=floor, offset=prop_offset)
     return output.check() if strict else output
 
 

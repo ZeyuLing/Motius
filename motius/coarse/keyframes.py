@@ -133,6 +133,16 @@ def decode(data):
     are inclusive row indices or unique beat labels. Scene tracks and edits are applied
     to the resulting Program in the ordinary world coordinate convention.
     """
+    if isinstance(data, dict) and "arcs" in data:
+        from copy import deepcopy
+
+        from .arcs import validate
+
+        core = dict(data)
+        arcs = core.pop("arcs")
+        result = decode(core)
+        validate(arcs, result["frames"])
+        return dict(result, arcs=deepcopy(arcs))
     if not isinstance(data, dict) or set(data) - {
         "rows",
         "palms",

@@ -199,6 +199,7 @@ class Program:
     events: list[int] = field(default_factory=list)
     chart: float = 0.0
     tracks: dict = field(default_factory=dict)
+    arcs: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.chart = float(self.chart)
@@ -232,6 +233,10 @@ class Program:
             time = np.asarray(track)[:, 0]
             if time[0] < 0 or time[-1] >= self.frames or np.any(time != np.rint(time)):
                 raise ValueError("Track times must be frame indices on this program")
+        if self.arcs or type(self.arcs) is not dict:
+            from .arcs import validate
+
+            validate(self.arcs, self.frames)
         intervals = {j: [] for j in EFFECTORS}
         for b in self.bindings:
             if (
@@ -325,7 +330,9 @@ class Program:
         return cls(len(curves), k, v, list(bindings), list(events))
 
     @classmethod
-    def independent(cls, frames, tracks, *, events=(), bindings=(), chart=0.0):
+    def independent(
+        cls, frames, tracks, *, events=(), bindings=(), chart=0.0, arcs=None
+    ):
         """Use the author's exact key times and tangents independently per channel.
 
         Only events and endpoints share a clock. The shared values are a cache
@@ -345,6 +352,7 @@ class Program:
             sorted(set(events)),
             chart,
             dict(tracks),
+            {} if arcs is None else arcs,
         )
         p.values = p.render_tracks(times)
         return p
@@ -374,6 +382,7 @@ class Program:
                 events=d.get("events", []),
                 bindings=d.get("bindings", []),
                 chart=d.get("chart", 0.0),
+                arcs=d.get("arcs", {}),
             )
         return cls(
             d["frames"],
@@ -383,6 +392,7 @@ class Program:
             d.get("events", []),
             d.get("chart", 0.0),
             d.get("tracks", {}),
+            d.get("arcs", {}),
         )
 
     def to_dict(self):
@@ -391,6 +401,7 @@ class Program:
         ):
             return {
                 "format": "tracks-v1",
+                **({"arcs": self.arcs} if self.arcs else {}),
                 "fps": FPS,
                 "frames": int(self.frames),
                 "chart": self.chart,
@@ -402,6 +413,7 @@ class Program:
             "fps": FPS,
             "frames": int(self.frames),
             "times": self.times.tolist(),
+            **({"arcs": self.arcs} if self.arcs else {}),
             "values": self.values.astype(float).round(7).tolist(),
             "bindings": self.bindings,
             "events": [int(t) for t in self.events],
@@ -488,13 +500,19 @@ class Program:
             from .interaction import scene
 
             program = scene(program, objects)
+        if "arcs" in source:
+            program = replace(program, arcs=source["arcs"])
         return program
 
     @property
     def key_count(self):
         """Independent plus shared keys, excluding derived caches and object paths."""
         shared = 0 if set(CORE_TRACKS).issubset(self.tracks) else len(self.times)
-        return shared + sum(map(len, self.tracks.values()))
+        return (
+            shared
+            + sum(map(len, self.tracks.values()))
+            + sum(map(len, self.arcs.values()))
+        )
 
     def render_tracks(self, t):
         """Interpolate in the original author axes even after rigid placement.

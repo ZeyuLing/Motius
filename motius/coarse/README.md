@@ -249,6 +249,53 @@ torchrun --standalone --nproc-per-node=2 -m motius.coarse.train local/index.json
 
 Restore at the same logical local paths on each training host. The replica verifies every part and reuses existing files only after size and hash checks. Batch size is per rank. The motion bank is partitioned by shard. Each rank samples its own subset. The validation bank is held on rank zero. To exercise restart, add `--stop-at 500` to the initial command. Then repeat the command with that option replaced by `--resume large/resume.pt`. Use the same world size, bank, training options and auxiliary data.
 
+### Elbows and knees on the same pose clock
+
+An optional `arcs` table controls bend direction around a shoulder-to-wrist
+or hip-to-ankle line. It stays inside the program. The input to the flow
+and the 73-joint skeleton are unchanged. The solver runs after the ordinary
+contact projection. Two operations are available.
+
+* `pose` describes the facing of the bend in the moving chest or pelvis
+  frame. Use it for sampled motion or deliberate pose edits. It is a soft
+  angular preference. A bad direction can change the pose.
+* `change` transfers variation over time. Each chain discards its constant
+  angular offset relative to the refiner, including the static part of a
+  style. Use it when only the pattern of changes is meaningful. It needs
+  at least two usable samples. An isolated pose calls for `pose`.
+
+The optional table maps either name to a list of ordered rows
+`[frame, left_elbow, right_elbow, left_knee, right_knee]`. Time is an
+absolute zero-based 30 Hz frame index, including in a relative-clock pose
+table. The same limb cannot use both operations. Code 255 leaves the
+observation blank. A nearly straight, unobservable limb can use that code.
+Each other word is an unsigned byte `64*axis + angle`. The axis is 0, 1
+or 2 for body left, up or forward. Project that axis onto the plane normal
+to the reach line and rotate it by `angle/64` turns about the directed
+line, using the right-hand rule. Select the least parallel axis when
+encoding captured poses. Four bytes per pose count the packed payload
+only. Frame indices, names and JSON storage are extra.
+
+```python
+from motius.coarse.reference import materialize, compact, program, change_beat
+
+# curves [T, 21 or 63], xyz [T, 73, 3] in metres in the same world.
+# beats is a list of [frame, label] pairs including 0 and T-1.
+rows = materialize(curves, beats, points=xyz, bounds=(.04, 8.))
+doc = compact(rows)
+edited = change_beat(doc, 1, elapsed=18)
+take = program(edited)
+```
+
+Playback needs only the compiled document. Clock edits move the discrete
+keys without interpolating integer codes. Gait replacement keeps upper
+directions with the performance and lower directions with the gait.
+Local bend points and authored elbow poles take precedence. A protected
+upper-body edit skips this pass. The inverse kinematics preserve wrist
+and ankle frames. Box and shaft clearance can reduce or cancel the change.
+The contact checks cover joint centres and the supported rigid primitives
+at integer frames. They do not provide a skin or continuous-time guarantee.
+
 ### Repair isolated stance errors after refinement
 
 A short support may be out of reach after the ordinary projection. Set

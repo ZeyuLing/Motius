@@ -158,15 +158,19 @@ def phrase(program, turns, *, count=None, first=None, extend=False):
         track[:, 0] += left
     tt += left
     events = sorted({int(f) + left for f in program.events}.union(tt.tolist()))
+    from .arcs import clock
+
+    arcs = clock(program.arcs, lambda i: i + left)
     partial = meter_turns(
-        Program.independent(n, tracks, events=events, chart=program.chart), tt
+        Program.independent(n, tracks, events=events, chart=program.chart, arcs=arcs),
+        tt,
     )
     tracks = dict(partial.tracks)
     for last in [False, True]:
         tracks[joint] = _outside(tracks[joint], tt, axis, last, n, extent)
     if tracks[joint] is partial.tracks[joint]:
         return PulseEdit(partial, tt, joint, int(axis), left)
-    new = Program.independent(n, tracks, events=events, chart=program.chart)
+    new = Program.independent(n, tracks, events=events, chart=program.chart, arcs=arcs)
     p = meter_turns(new, tt)
     return PulseEdit(p, tt, joint, int(axis), left)
 

@@ -61,6 +61,8 @@ def integer_clock(ticks, frames, gaps=None):
 
 def instants(program):
     t = set(program.events) | set(program.times.tolist())
+    for rows in program.arcs.values():
+        t.update(row[0] for row in rows)
     for values in program.tracks.values():
         t.update(int(key[0]) for key in values)
     return np.array(sorted(t), dtype=int)
@@ -178,8 +180,11 @@ def apply_clock(program, t, new):
         k: [[mapping[row[0]], *row[1:]] for row in path]
         for k, path in program.tracks.items()
     }
+    from .arcs import clock
+
     result = replace(
         program,
+        arcs=clock(program.arcs, mapping.__getitem__),
         frames=int(frames),
         times=np.array([mapping[i] for i in program.times]),
         events=[mapping[i] for i in program.events],

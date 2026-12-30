@@ -58,6 +58,8 @@ def retime(program: Program, frames, alignment=None):
     edges = {b[k] for b in program.bindings for k in ("start", "end")} | set(
         program.events
     )
+    for rows in program.arcs.values():
+        edges.update(row[0] for row in rows)
     times = np.unique(np.r_[before, sorted(edges)])
     ticks = np.rint(np.interp(times, before, after))
     # Allocate distinct target frames for all marked beats. User-provided
@@ -117,7 +119,11 @@ def retime(program: Program, frames, alignment=None):
             chart=program.chart if k in WORLD_TRACKS else 0.0,
         )
         tracks[k] = np.column_stack((indices, points)).tolist()
-    return replace(result, chart=program.chart, tracks=tracks), old
+    from .arcs import clock
+
+    return replace(
+        result, chart=program.chart, tracks=tracks, arcs=clock(program.arcs, update)
+    ), old
 
 
 def compose(source, locomotion, *, rotate_path=True, carry_bob=0.0):
@@ -390,7 +396,9 @@ def retarget(
         if not np.allclose(arc, translation, rtol=0, atol=1e-8):
             options.append(solve(arc))
         selected = choose_path(source, target, vector, gap, options, strict=strict)
-    if preserve_flexion:
+    if preserve_flexion and not any(
+        row[1] != 255 or row[2] != 255 for rows in program.arcs.values() for row in rows
+    ):
         from .arm_posture import preserve_flexion as adjust
 
         selected = (
@@ -494,6 +502,8 @@ def replace_gait(source, locomotion):
     for obj in (source, locomotion):
         if obj.bindings or set(obj.tracks) != set(CORE_TRACKS):
             raise ValueError("Expected unbound independent core tracks")
+    from .arcs import combine
+
     tracks = deepcopy(source.tracks)
     for k in ("root", "Lfoot", "Rfoot"):
         tracks[k] = deepcopy(locomotion.tracks[k])
@@ -502,4 +512,5 @@ def replace_gait(source, locomotion):
         tracks,
         events=sorted(set(source.events) | set(locomotion.events)),
         chart=source.chart,
+        arcs=combine(source.arcs, locomotion.arcs),
     )

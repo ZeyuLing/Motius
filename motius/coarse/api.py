@@ -61,6 +61,15 @@ def load_program(path, *, repair=False, palms=None):
 def compile_program(data, *, palms=None):
     """Decode tracks or an already compiled program, preserving scene bindings."""
     if "rows" in data:
+        if "blend" in data or (
+            isinstance(data["rows"], list)
+            and any(isinstance(x, list) and len(x) == 9 for x in data["rows"])
+        ):
+            from .reference import program
+
+            if palms:
+                raise ValueError("Use palm annotations on ordinary authored rows")
+            return program(data)
         from .keyframes import decode
 
         data = decode(data)

@@ -11,13 +11,15 @@ from .keyframes import _emit, _grid, decode, encode_bounded
 from .program import CORE, Program
 
 
-def materialize(curves, keys, *, decimals=1, bounds=None):
+def materialize(curves, keys, *, decimals=1, bounds=None, points=None):
     """Expand a list of [source frame, beat name] using measured core tracks.
 
     The first and last frames are mandatory. The source clock is retained.
     Supplying (position_m, angle_deg) keeps every named pose and may insert
     additional unlabeled rows to bound interpolation error. No binding or
     object is inferred. The result can be edited and played without curves.
+    Optional measured joint centres [frames, 73, 3] add four direction bytes
+    per named pose. Intermediate timing corrections carry no new directions.
     """
     if type(decimals) is not int or not 0 <= decimals <= 4:
         raise ValueError("Choose zero to four fractional digits")
@@ -63,6 +65,10 @@ def materialize(curves, keys, *, decimals=1, bounds=None):
     for row in result["rows"]:
         at += row[0]
         row[1] = names.get(at, "")
+    if points is not None:
+        from .arcs import measure
+
+        result["arcs"] = measure(points, x, list(names))
     return result
 
 
@@ -154,6 +160,10 @@ def compact(table):
     followed by the nonzero offsets. Units are mm and tenths of a degree.
     The compact form represents a measured core trajectory with no bindings.
     """
+    if isinstance(table, dict) and "arcs" in table:
+        payload = dict(table)
+        arcs = payload.pop("arcs")
+        return dict(compact(payload), arcs=deepcopy(arcs))
     t, names, v = _parts(table)
     idx = [i for i, z in enumerate(names) if z]
     if (
@@ -186,6 +196,10 @@ def expand(doc, *, depth=None):
         or not doc["rows"]
     ):
         raise ValueError("Expected a nonempty pose table")
+    if "arcs" in doc:
+        payload = dict(doc)
+        arcs = payload.pop("arcs")
+        return dict(expand(payload, depth=depth), arcs=deepcopy(arcs))
     if depth is not None and (type(depth) is not int or depth < 0):
         raise ValueError("Invalid depth")
     if any(not isinstance(r, list) or len(r) not in (8, 9) for r in doc["rows"]):
@@ -231,6 +245,19 @@ def change_beat(doc, index, *, values=None, elapsed=None, label=None):
     Unchanged rows are expanded before making a change so that an equality
     marker on a later beat cannot accidentally change its value.
     """
+    if isinstance(doc, dict) and "arcs" in doc:
+        from .arcs import clock, validate
+
+        base = dict(doc)
+        arcs = base.pop("arcs")
+        changed = change_beat(base, index, values=values, elapsed=elapsed, label=label)
+        before = np.cumsum([r[0] for r in base["rows"]])
+        after = np.cumsum([r[0] for r in changed["rows"]])
+        validate(arcs, int(before[-1]) + 1)
+        changed["arcs"] = clock(
+            arcs, lambda i: round(float(np.interp(i, before, after)))
+        )
+        return changed
     if isinstance(doc, dict) and "blend" in doc:
         base = dict(doc)
         blend = base.pop("blend")
@@ -297,6 +324,10 @@ def smooth(curves, table):
     """
     from ._reference_spline import select
 
+    if isinstance(table, dict) and "arcs" in table:
+        payload = dict(table)
+        arcs = payload.pop("arcs")
+        return dict(smooth(curves, payload), arcs=deepcopy(arcs))
     d = _ordinary(table)
     t, _, v = _parts(d)
     p = Program.author(decode(d))
@@ -322,6 +353,11 @@ def program(doc):
     if not isinstance(doc, dict):
         raise TypeError("Expected a pose table")
     d = dict(doc)
+    if "arcs" in d:
+        from dataclasses import replace
+
+        arcs = d.pop("arcs")
+        return replace(program(d), arcs=deepcopy(arcs))
     blend = d.pop("blend", None)
     d = _ordinary(d)
     p = Program.author(decode(d))

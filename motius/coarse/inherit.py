@@ -183,6 +183,8 @@ def replace_gait(performance: Program, gait: Program, rig: Rig, *, events=()):
     axes = {
         k: deepcopy(performance.tracks[k]) for k in POLES if k in performance.tracks
     }
+    from .arcs import combine
+
     cuts = sorted({*performance.events, *gait.events, *events})
     width = WIDTH if y[:, CORE:].any() else CORE
     return Program(
@@ -193,6 +195,7 @@ def replace_gait(performance: Program, gait: Program, rig: Rig, *, events=()):
         events=cuts,
         chart=gait.chart,
         tracks=axes,
+        arcs=combine(performance.arcs, gait.arcs),
     )
 
 
