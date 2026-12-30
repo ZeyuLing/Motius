@@ -1277,6 +1277,44 @@ in world coordinates and rejects durations that would merge distinct
 poses or truncate support. Explicit event or scene tracks need their own
 matching clock. Use a separate recipe for external event annotation.
 
+## Evaluate wrist contacts between frames
+
+Use fractional frame numbers to sample a resolved Vicon73 take. The two
+wrist tracks come from the program. The refiner receives the same 41
+control channels. This calculation runs after sampling and uses no reference
+motion from another clip.
+
+```python
+import numpy as np
+from motius.coarse.subframe import sample_wrists
+
+times = np.arange(4 * (len(result.local) - 1) + 1) / 4
+sample = sample_wrists(
+    result.local, result.root, times, rig, result.required, result.goals,
+    program=program,
+)
+```
+
+This gives 120 Hz samples on the closed interval between the first and
+last 30 Hz pose. Integer poses remain unchanged. Supply the program to
+keep adjacent bindings separate. Without it, adjacent marked wrist
+samples form one continuous interval. Each target follows the straight
+segment between its resolved positions. The two arms share the spine
+solve. The solver preserves the interpolated world rotation of each bound
+wrist and checks joint centres against the floor.
+
+The output holds local rotations, root positions, a two-wrist activity
+mask, residuals in metres and minimum joint heights. By default an
+unreachable wrist or violated floor check raises an exception. Use
+`strict=False` to inspect residuals. The checks apply at queried times.
+This function addresses wrist points. For a rotating prop evaluate its
+socket trajectory separately. Use the foot solver for ankle bindings.
+
+When comparing a path edit with its source, pass the other take's root
+with `other_root=` to both calls. It shares the tighter upper-body floor
+clearance. This assumes the edit already preserves the upper body, frame
+clock and world contact locations.
+
 ## Refining a hand support edit
 
 Use `motius.coarse.ledge` on a 30 Hz Vicon73 take after posing the
