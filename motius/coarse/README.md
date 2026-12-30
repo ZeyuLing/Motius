@@ -1277,6 +1277,32 @@ in world coordinates and rejects durations that would merge distinct
 poses or truncate support. Explicit event or scene tracks need their own
 matching clock. Use a separate recipe for external event annotation.
 
+## Bind interactions to a named beat
+
+In elapsed pose rows a label can locate an event or a contact. Pick unique
+names for referenced rows. Unreferenced rows may repeat. Moving a row,
+inserting a preparatory pose or adjusting the elapsed intervals changes the
+resolved frame times when the program is compiled again.
+
+```python
+from motius.coarse.keyframes import decode
+
+data = {"rows": rows, "palms": [["R", "plant", "release"]]}
+tracks = decode(data)
+```
+
+Both endpoints of a palm span are inclusive. Use either two labels or two
+zero-based row indices. In events, binding intervals, grip intervals, and
+the time column of detail, pole, binding and object trajectories, integers
+continue to refer to frames. A string in those positions refers to a beat.
+For example, a box translation key and both grips can use the same lift
+beat. The decoder rejects a missing or ambiguous reference. The original
+pose table is unchanged, so keep it for further edits.
+
+Beat labels resolve timing only. Supply the actual socket trajectory and
+local offsets to define a rigid interaction. No string or additional mask
+is passed to the network.
+
 ## Evaluate wrist contacts between frames
 
 Use fractional frame numbers to sample a resolved Vicon73 take. The two

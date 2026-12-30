@@ -68,11 +68,69 @@ def _track(keys):
     return [r for r, take in zip(keys, keep) if take]
 
 
+class _BeatTimes:
+    """Resolve semantic references against the edited clock, before compilation."""
+
+    def __init__(self, phases):
+        self.indices = {}
+        self.phases = phases
+        for i, (_, name) in enumerate(phases):
+            self.indices[name] = None if name in self.indices else i
+
+    def index(self, name):
+        i = self.indices.get(name)
+        if not name.strip() or i is None:
+            raise ValueError(f"Expected a unique beat label, got {name!r}")
+        return i
+
+    def frame(self, time):
+        if isinstance(time, str):
+            return self.phases[self.index(time)][0]
+        return time
+
+    def track(self, keys):
+        if not isinstance(keys, (list, tuple)):
+            return keys
+        return [[self.frame(t), *value] for t, *value in keys]
+
+    def binding(self, entry):
+        result = dict(entry)
+        for key in ("start", "end"):
+            if key in result:
+                result[key] = self.frame(result[key])
+        for key in ("track", "carrier", "orientation"):
+            if key in result:
+                result[key] = self.track(result[key])
+        return result
+
+    def object(self, entry):
+        result = dict(entry)
+        for key in ("translation", "rotation"):
+            if key in result:
+                result[key] = self.track(result[key])
+        if "grips" in result:
+            result["grips"] = [self.binding(v) for v in result["grips"]]
+        return result
+
+    def extras(self, data):
+        fields = {}
+        if "events" in data:
+            fields["events"] = [self.frame(t) for t in data["events"]]
+        if "bindings" in data:
+            fields["bindings"] = [self.binding(v) for v in data["bindings"]]
+        if "objects" in data:
+            fields["objects"] = [self.object(v) for v in data["objects"]]
+        for k in ("poles", "detail"):
+            if k in data:
+                fields[k] = {name: self.track(v) for name, v in (data[k] or {}).items()}
+        return fields
+
+
 def decode(data):
     """Translate elapsed-frame rows to independent tracks in metres and degrees.
 
     The hip column is already centred on the joint. Both palm endpoints
-    are inclusive row indices. Scene tracks and any later edits are applied
+    are inclusive row indices or unique beat labels. Scene tracks and edits are applied
     to the resulting Program in the ordinary world coordinate convention.
     """
     if not isinstance(data, dict) or set(data) - {
@@ -110,6 +168,7 @@ def decode(data):
         for j, cell in enumerate([hip, body[:3], body[3:], *tips]):
             coords = cell if j in (1, 2) else [v / 100 for v in cell]
             tracks[j].append([at, *coords])
+    clock = _BeatTimes(phases)
     contacts = []
     if not isinstance(data.get("palms", []), list):
         raise TypeError("Expected palm spans")
@@ -117,6 +176,8 @@ def decode(data):
         if not isinstance(span, list) or len(span) != 3:
             raise ValueError("Invalid palm span")
         side, a, b = span
+        if isinstance(a, str) and isinstance(b, str):
+            a, b = clock.index(a), clock.index(b)
         if (
             side not in ("L", "R")
             or type(a) is not int
@@ -135,11 +196,7 @@ def decode(data):
         "feet": [la, ra],
         "phases": phases,
         "relations": contacts,
-        **{
-            name: data[name]
-            for name in ("detail", "poles", "objects", "events", "bindings")
-            if name in data
-        },
+        **clock.extras(data),
     }
 
 
