@@ -385,6 +385,14 @@ def project(
     n = len(curves)
     if local.shape != (n, 73, 3, 3) or (program is not None and n != program.frames):
         raise ValueError("Inconsistent articulated timeline")
+    if program is not None:
+        for bind in program.bindings:
+            if bind.get("toe_support"):
+                toe = TIPS[EFFECTORS.index(bind["joint"])] + 1
+                if not np.allclose(
+                    rig.body[toe], bind["marker"], rtol=0.0, atol=1.0e-6
+                ):
+                    raise ValueError("Compile the toe roll for the target skeleton")
     if curves.shape == (n, CORE):
         curves = np.pad(curves, ((0, 0), (0, WIDTH - CORE)))
     elif curves.shape != (n, WIDTH):
@@ -576,7 +584,10 @@ def project(
                     # an azimuth flip when the foot points straight down.
                     ankle_rot = tr(lower) @ g[:, foot]
                     toe_rot = tr(g[:, foot]) @ g[:, foot + 1]
-                    rr = ease_rotation(ankle_rot, 43.0)
+                    which = locked[:, TIPS.index(foot)]
+                    rr = ease_rotation(
+                        ankle_rot, 43.0, fixed=which if which.any() else None
+                    )
                     rt = ease_rotation(toe_rot, 38.0)
                     if np.max(abs(rr - ankle_rot)) + np.max(abs(rt - toe_rot)) < 0.001:
                         break

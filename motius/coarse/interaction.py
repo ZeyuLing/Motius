@@ -130,7 +130,10 @@ def execute(bind, t, yaw, v, index, chart=0.0):
         return point
     r = orientation(bind["orientation"], t)
     local = r if bind.get("space", "world") == "actor" else tr(heading(yaw)) @ r
-    v[:, 39 + 6 * index : 45 + 6 * index] = six(local)
+    # A heel lift defines the ankle trajectory. Keep its derived orientation
+    # in the socket, without injecting a sparse facing track into the model.
+    if "toe_support" not in bind:
+        v[:, 39 + 6 * index : 45 + 6 * index] = six(local)
     return point - vec(r, marker(bind))
 
 

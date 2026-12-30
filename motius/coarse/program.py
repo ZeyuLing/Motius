@@ -261,6 +261,16 @@ class Program:
                         "Socket needs a finite prop-space point and carrier rotation"
                     )
                 orientation(b["carrier"], [b["start"]])
+            if "toe_support" in b and (
+                b["toe_support"] != "roll"
+                or b["joint"] not in EFFECTORS[2:]
+                or b.get("space", "world") != "world"
+                or "orientation" not in b
+                or "marker" not in b
+                or "carrier" in b
+                or "point" in b
+            ):
+                raise ValueError("A toe support needs an oriented world foot socket")
             if "palm_support" in b and (
                 b["palm_support"] not in ("plant", "slide")
                 or b["joint"] not in EFFECTORS[:2]
@@ -283,7 +293,19 @@ class Program:
             if "orientation" in b or "marker" in b:
                 from .interaction import marker, orientation
 
-                marker(b)
+                offset = marker(b)
+                if "toe_support" in b and (
+                    not np.any(offset)
+                    or not np.allclose(
+                        np.asarray(b["track"], float)[:, 1:],
+                        np.asarray(b["track"], float)[0, 1:],
+                        atol=1.0e-6,
+                        rtol=0.0,
+                    )
+                ):
+                    raise ValueError(
+                        "Toe pivot needs a stationary site and a toe offset"
+                    )
                 if "orientation" in b:
                     orientation(b["orientation"], [b["start"]])
 

@@ -256,7 +256,7 @@ def program(data, rig, *, frames=None, limit=None, palms=True):
         not isinstance(data, dict)
         or "rows" not in data
         or data.get("format", "reach-v1") != "reach-v1"
-        or set(data) - {"format", "rows", "arcs", "objects", "limit"}
+        or set(data) - {"format", "rows", "arcs", "objects", "limit", "rolls"}
     ):
         raise ValueError("Expected normalized pose rows, optional arcs and objects")
     if "limit" in data and type(data["limit"]) is not bool:
@@ -268,6 +268,10 @@ def program(data, rig, *, frames=None, limit=None, palms=True):
     raw = {"rows": data["rows"]}
     p, info = _compile(raw, rig, frames=frames, limit=limit, palms=palms)
     p = _with_bindings(p, info)
+    if "rolls" in data:
+        from .roll import apply
+
+        p = apply(p, rig, data, info["times"])
     if "arcs" in data:
         words = deepcopy(data["arcs"])
         t = np.array([e[0] for e in raw["rows"]], dtype=np.intp)

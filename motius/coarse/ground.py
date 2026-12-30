@@ -50,11 +50,10 @@ class Ground:
             if program.frames != n:
                 raise ValueError("Ground timeline mismatch")
             for bind in program.bindings:
-                if (
-                    bind.get("palm_support")
-                    and not active[bind["start"] : bind["end"] + 1].all()
-                ):
-                    raise ValueError("Missing ground for a planted palm")
+                if (bind.get("palm_support") or bind.get("toe_support")) and not active[
+                    bind["start"] : bind["end"] + 1
+                ].all():
+                    raise ValueError("Missing ground for a planted palm or foot")
         return active
 
     @classmethod
@@ -71,9 +70,15 @@ class Ground:
                 continue
             end = bind["end"]
             foot = bind["joint"] in EFFECTORS[2:]
-            if bind.get("palm_support") or (
-                foot
-                and -0.001 <= tips[end, EFFECTORS.index(bind["joint"]), 1] <= 0.115001
+            if (
+                bind.get("palm_support")
+                or bind.get("toe_support")
+                or (
+                    foot
+                    and -0.001
+                    <= tips[end, EFFECTORS.index(bind["joint"]), 1]
+                    <= 0.115001
+                )
             ):
                 last = max(last, int(end))
         if last < 0:
