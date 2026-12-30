@@ -58,6 +58,32 @@ python -m motius.coarse refine draft.json motion.npz --checkpoint refiner/ema.pt
 
 `edit.walk_edit` composes a lower-body program with a timed upper-body performance and supports an exact articulated layer copy. `edit.retime` maps internal event pairs and contact intervals. `edit.retarget` supports fixed world handles and explicitly movable props. Infeasible explicit locks raise on strict export. Use `--allow-residual` to inspect violations. Floor checks evaluate skeletal points. They provide no guarantee about a skinned mesh.
 
+### Reduce knee impulses after projection
+
+Call `ease` on a projected `Animation` at 30 Hz, before baking a clip for playback.
+
+```python
+from motius.coarse.easing import ease
+
+swing = ease(animation)
+anchored = ease(animation, pelvis_mm=3.0)
+```
+
+The default can adjust a swing leg when the ankle misses its target. It
+leaves the root and upper body unchanged. A budget in (0, 6] millimetres
+also permits a small pelvis translation. The lower spine pivots around
+the fixed chest while both legs are reconstructed against the ankle
+transforms. Actor-relative bindings disallow this translation on their
+active frames. A zero budget disables this option.
+
+This optional CPU pass checks the resulting world positions, contact
+errors, floor, box and tool clearance, and motion differences before
+returning a candidate. It preserves the program, controls and raw prediction.
+It can return the input unchanged, including for explicit joint detail
+or a clip shorter than five frames. It uses the complete take for final
+validation and requires no retraining. Check between-frame contacts again
+when exporting to a player with a different interpolation rule.
+
 ## Whole-pose keyframes
 
 A writer can also set all the important body coordinates on one clock. Each row contains the elapsed frame count, a free name for the beat, the hip midpoint, six unwrapped angles, two wrists and two ankles in left-to-right order. The first count is zero. Subsequent counts are positive integers at 30 Hz. The label is for editing and never enters the model.
@@ -1170,6 +1196,21 @@ Clock values, contact spans, object tracks and labels do not participate
 in this repair. A request for a missing closing bracket uses the separate
 `--repair-array` option. Decoding checks only the program grammar. Check
 reach, support, stance and the solved output before accepting a motion.
+
+### Normalize spelled integers in an elapsed pose table
+
+For a separate opt-in normalization before compilation, call
+`from motius.coarse.row_numbers import normalize_numbers` and then
+`text, changes = normalize_numbers(reply, elapsed=True)`.
+The function accepts single integer words and hyphenated cardinals
+through ninety-nine in pose vectors, with an optional minus sign.
+The `elapsed` option also allows unsigned words in the relative frame
+count. It defaults to false. Quoted labels, absolute times, event
+markers, contact intervals and object parameters are never repaired.
+Every other field has to satisfy the normal elapsed-pose decoder.
+Keep the unmodified reply, the edit list and the normalized text.
+This is a separate processing step. It leaves existing recovery
+versions and their recorded input digests unchanged.
 
 ## Refining a hand support edit
 
