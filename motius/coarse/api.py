@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -302,12 +302,23 @@ class Animation:
         )
 
 
-def preflight(program, rig, *, floor=True, hip_drop=0.0, literal=False, stance=None):
+def preflight(
+    program,
+    rig,
+    *,
+    floor=True,
+    hip_drop=0.0,
+    literal=False,
+    stance=None,
+    swing_budget=None,
+):
     """Return the proposed pelvis and free-limb fit without running the model.
 
     The same fit is used by refine(..., reach_budget=metres). All diagnostics
     are distances in metres. Reject large changes or edit the program before
     sampling when the required travel changes the intended action.
+    An optional swing budget changes free samples between the fitted
+    poses. Diagnostics describe the reach correction before that step.
     """
     from .envelope import fit
 
@@ -321,7 +332,13 @@ def preflight(program, rig, *, floor=True, hip_drop=0.0, literal=False, stance=N
         floor=floor,
         level=False,
     )[0]
-    return fit(program, world, rig, floor=floor)
+    entry = fit(program, world, rig, floor=floor)
+    if swing_budget is None:
+        return entry
+    from .swing import smooth
+
+    curves = smooth(program, entry.curves, rig, swing_budget, floor=floor)
+    return replace(entry, curves=curves)
 
 
 def execution(
@@ -335,13 +352,16 @@ def execution(
     floor=True,
     level=None,
     reach_budget=None,
+    swing_budget=None,
 ):
     """Return world controls, sampling controls and the inverse root rotation.
 
     Every producer of author supervision uses the same function as inference.
     The inverse affects playback only and never becomes a learned input.
     Setting reach_budget selects authored coordinates and bounds the extra
-    pelvis displacement during reach fitting. The default skips this step.
+    pelvis displacement during reach fitting. Optionally pass swing_budget
+    in metres to smooth free intervals after this fit. Endpoints, event
+    poses and all active supports stay fixed. Both steps are opt-in.
     """
     on_plane = (
         floor.active(program.frames, program) if isinstance(floor, Ground) else None
@@ -375,6 +395,10 @@ def execution(
         from .envelope import fit
 
         c = fit(program, c, rig, floor=floor).within(reach_budget)
+    if swing_budget is not None:
+        from .swing import smooth
+
+        c = smooth(program, c, rig, swing_budget, floor=floor)
     normalize = authored if level is None else level
     if normalize:
         staged, inverse = level_for_sampling(c)
@@ -400,6 +424,7 @@ def refine(
     turn_prior=None,
     support_repair=0.0,
     reach_budget=None,
+    swing_budget=None,
     free_clearance=None,
     **sampling,
 ):
@@ -434,6 +459,7 @@ def refine(
         floor=floor,
         level=level,
         reach_budget=reach_budget,
+        swing_budget=swing_budget,
     )
     if getattr(sampler, "reference", None) is None:
         ref = raw = sampler.generate(staged, **sampling)
