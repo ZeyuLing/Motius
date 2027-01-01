@@ -84,6 +84,20 @@ SMPL_22_PARENTS = [
 ]
 
 
+# SMPL22 normalized Laplacian, four nontrivial modes, topology_mix=0.25.
+# The two repeated modes use the orthonormalized projections of L-R hip
+# and L-R shoulder onto their common eigenspace. Translation is slot zero.
+# SHA256 of 23 little-endian float32s: 93c110e29d4b1893feb0b7ca1fe4e8b29cfd2abd0b32c46346cd382ff1baf532
+KT_SMPL22_V1 = (
+    0.0, 1.0652751922607422, 2.057671070098877, 3.001335859298706,
+    4.087092876434326, 5.054271697998047, 5.949882507324219, 7.095945358276367,
+    8.049237251281738, 8.912738800048828, 10.105691909790039, 11.034403800964355,
+    11.930014610290527, 13.154312133789062, 14.050468444824219, 14.954121589660645,
+    16.13106918334961, 17.01386833190918, 17.835546493530273, 18.983095169067383,
+    19.75, 20.98114013671875, 21.802818298339844,
+)
+
+
 def _compute_spectral_coords(num_joints: int = 22, num_modes: int = 4) -> np.ndarray:
     """
     Compute spectral coordinates from the SMPL-22 kinematic tree graph Laplacian.
@@ -297,6 +311,7 @@ class MotionWanRotaryPosEmbed(nn.Module):
         joint_pos_mode: str = "sequential",
         num_spectral_modes: int = 4,
         spectral_scale: Optional[float] = None,
+        kt_positions: Optional[Tuple[float, ...]] = None,
     ):
         super().__init__()
 
@@ -306,6 +321,9 @@ class MotionWanRotaryPosEmbed(nn.Module):
         self.joint_pos_mode = joint_pos_mode
         self.num_spectral_modes = num_spectral_modes
         self.spectral_scale = spectral_scale
+        if kt_positions is not None and joint_pos_mode != "spectral_unified":
+            raise ValueError("KT coordinates require spectral_unified joint positions")
+        self.kt_positions = None
 
         # Split attention head dimension between temporal and joint axes
         # j_dim gets half, t_dim gets the rest (handles odd dimensions)
@@ -466,12 +484,19 @@ class MotionWanRotaryPosEmbed(nn.Module):
             self.register_buffer("freqs_sin_t", freq_sin_t, persistent=False)
 
             scale = spectral_scale if spectral_scale is not None else 22.0
-            spectral_positions = _compute_projected_spectral_positions(
-                num_joints=22,
-                num_modes=num_spectral_modes,
-                spectral_scale=scale,
-                position_offset=1.0,
-            )
+            if kt_positions is None:
+                # Historical checkpoints did not store the training basis.
+                spectral_positions = _compute_projected_spectral_positions(
+                    num_joints=22, num_modes=num_spectral_modes,
+                    spectral_scale=scale, position_offset=1.0,
+                )
+            else:
+                positions = np.asarray(kt_positions, dtype=np.float64)
+                if (positions.shape != (23,) or not np.isfinite(positions).all()
+                        or positions[0] != 0 or not np.all(np.diff(positions) > 0)):
+                    raise ValueError("Expected 23 increasing finite KT positions starting at 0")
+                spectral_positions = positions[1:]
+            self.kt_positions = (0.0, *spectral_positions.tolist())
 
             # Now use get_1d_rotary_pos_embed with these fractional positions
             # (same j_dim=64 frequency basis as sequential mode)
@@ -564,6 +589,16 @@ class MotionWanRotaryPosEmbed(nn.Module):
                 f"Unknown joint_pos_mode: '{joint_pos_mode}'. "
                 f"Must be one of 'sequential', 'spectral', 'spectral_unified', 'dfs'."
             )
+
+    def _apply(self, fn, recurse=True):
+        # Module.to(dtype=...) must not permanently round the phase tables.
+        original = dict(self.named_buffers(recurse=False))
+        super()._apply(fn, recurse=recurse)
+        for name, tensor in original.items():
+            result = getattr(self, name)
+            if result.dtype != tensor.dtype and not tensor.is_meta:
+                setattr(self, name, tensor.to(device=result.device))
+        return self
 
     def forward(self, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """

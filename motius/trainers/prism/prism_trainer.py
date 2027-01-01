@@ -122,6 +122,10 @@ class PrismTrainer(BaseTrainer):
         num_frames = batch.get('num_frames')
 
         # ---- VAE encoding + data prep (fp32, no autocast) ----
+        # A cropped standalone clip has no predecessor. Avoid leaking the
+        # previous source frame through the precomputed translation delta.
+        motion = motion.clone()
+        motion[:, 0, 3:6] = 0
         latents = self.encode_motion(motion)
         batch_size, _, latent_frames, latent_joints = latents.shape
 
@@ -149,8 +153,8 @@ class PrismTrainer(BaseTrainer):
                         device=latents.device, dtype=transformer_dtype
                     )
                     null_mask = self._null_text_mask.to(device=latents.device)
-                    text_states[drop_mask] = null_emb
-                    text_mask[drop_mask] = null_mask
+                    text_states = torch.where(drop_mask[:, None, None], null_emb, text_states)
+                    text_mask = torch.where(drop_mask[:, None], null_mask, text_mask)
         else:
             text_states, text_mask = self.encode_prompt_with_mask(
                 captions,
@@ -158,6 +162,9 @@ class PrismTrainer(BaseTrainer):
                 prompt_drop_rate=self.prompt_drop_rate,
                 dtype=next(self.bundle.transformer.parameters()).dtype,
             )
+        # UMT5 can return nonzero hidden states at padding positions.
+        # Match inference for online, cached and empty prompt embeddings.
+        text_states = text_states.masked_fill(~text_mask.bool().unsqueeze(-1), 0)
         condition_frame_mask_vae = self.create_condition_mask(
             latents,
             frame_condition_rate=self.frame_condition_rate,
@@ -173,6 +180,22 @@ class PrismTrainer(BaseTrainer):
         )
         scheduler_timesteps = self.scheduler.timesteps.to(device=latents.device)
         timesteps = scheduler_timesteps[step_indices]
+
+        valid_targets = padding_mask.bool() & condition_frame_mask_vae[:, 0]
+        stats = latents.detach().float()
+        weights = valid_targets[:, None].float()
+        count = weights.sum().clamp_min(1)
+        channel_mean = (stats * weights).sum((0, 2, 3)) / count
+        centered = stats - channel_mean[None, :, None, None]
+        channel_var = (centered.square() * weights).sum((0, 2, 3)) / count
+        channel_std = channel_var.sqrt()
+        self._last_latent_norm_stats = {
+            "latent_norm_mean": channel_mean.mean(),
+            "latent_norm_std": (channel_var.mean() + channel_mean.var(unbiased=False)).sqrt(),
+            "latent_norm_channel_mean_abs_max": channel_mean.abs().max(),
+            "latent_norm_channel_std_min": channel_std.min(),
+            "latent_norm_channel_std_max": channel_std.max(),
+        }
 
         noisy_latents, targets = self.add_flow_noise(latents, timesteps)
         noisy_latents = torch.where(condition_frame_mask_vae, noisy_latents, latents)
@@ -311,16 +334,6 @@ class PrismTrainer(BaseTrainer):
         latents = (
             latents - self.latents_mean.to(latents)
         ) / self.latents_std.to(latents)
-        stats = latents.detach().float()
-        channel_mean = stats.mean(dim=(0, 2, 3))
-        channel_std = stats.std(dim=(0, 2, 3), unbiased=False)
-        self._last_latent_norm_stats = {
-            "latent_norm_mean": stats.mean(),
-            "latent_norm_std": stats.std(unbiased=False),
-            "latent_norm_channel_mean_abs_max": channel_mean.abs().max(),
-            "latent_norm_channel_std_min": channel_std.min(),
-            "latent_norm_channel_std_max": channel_std.max(),
-        }
         return latents
 
     @torch.no_grad()

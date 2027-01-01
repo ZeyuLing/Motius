@@ -27,6 +27,37 @@ def rotation_6d_to_axis_angle(value):
     return quaternion_to_axis_angle(matrix_to_quaternion(matrix))
 
 
+def _blend_boundaries(motion, boundaries, protected_frames=0, width=5):
+    """Centered, tapered smoothing using real context on both sides of a join."""
+    # Use the original samples for every window, including overlapping joins.
+    frames = motion.shape[1]
+    if frames < 3 or width < 1:
+        return motion
+    device = motion.device
+    t = torch.arange(frames, device=device)
+    strength = torch.zeros(frames, device=device)
+    for boundary in boundaries:
+        distance = (t + 0.5 - int(boundary)).abs()
+        strength = torch.maximum(strength, (1 - distance / width).clamp_min(0))
+    strength[:protected_frames] = 0
+    where = torch.nonzero(strength > 0).flatten()
+    if not len(where):
+        return motion
+    offsets = torch.arange(-width, width + 1, device=device)
+    # Shrink symmetrically at clip edges to preserve constants and ramps.
+    radius = torch.minimum(where, frames - 1 - where)
+    weights = torch.exp(-2 * (offsets.float() / width).square())
+    weights = weights * (offsets.abs() <= radius[:, None])
+    weights /= weights.sum(dim=1, keepdim=True)
+    indices = (where[:, None] + offsets).clamp(0, frames - 1)
+    center = motion[:, where].float()
+    delta = motion[:, indices].float() - center.unsqueeze(2)
+    filtered = (delta * weights[None, :, :, None, None]).sum(2)
+    out = motion.clone()
+    out[:, where] = (center + strength[None, where, None, None] * filtered).to(motion.dtype)
+    return out
+
+
 class PrismARPipeline(DiffusionPipeline):
     """Autoregressive Text-to-Motion Pipeline.
 
@@ -128,6 +159,7 @@ class PrismARPipeline(DiffusionPipeline):
         dtype: Optional[torch.dtype] = None,
         device: Optional[torch.device] = None,
         first_frame_latents: Optional[torch.Tensor] = None,
+        generator: Optional[torch.Generator] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare latents for denoising with optional prefix-frame conditioning.
 
@@ -154,7 +186,7 @@ class PrismARPipeline(DiffusionPipeline):
             num_joints,
         )
 
-        latents = randn_tensor(shape, generator=None, device=device, dtype=dtype)
+        latents = randn_tensor(shape, generator=generator, device=device, dtype=dtype)
 
         # Create condition tensor and mask
         condition = torch.zeros_like(latents)
@@ -172,50 +204,19 @@ class PrismARPipeline(DiffusionPipeline):
         return latents, condition, first_frame_mask
 
 
-    def set_kafs_alpha(self, mode: str = "none", alpha_vals: Optional[torch.Tensor] = None, device: Optional[torch.device] = None) -> None:
-        """Set KAFS (Kinematic-Adaptive Flow Scheduling) per-joint timestep scaling.
+    def set_kafs_alpha(self, mode="none", alpha_vals=None, device=None):
+        """Set the backend default. Per-call overrides leave this state alone."""
+        self._kafs_alpha_map = self._kafs_coefficients(
+            mode, self.vae.device if device is None else device, alpha_vals
+        )
+        self._kafs_mode = mode
 
-        Args:
-            mode: KAFS mode to use. Options:
-                - "none": No KAFS scaling (standard baseline)
-                - "depth_driven": Per-joint scaling based on kinematic tree depth
-                - "uniform": Uniform scaling with all alphas set to a constant
-                - "random": Random alphas for ablation control
-                - "custom": Use provided alpha_vals tensor
-            alpha_vals: Custom alpha values tensor [num_joints] if mode=="custom".
-                        If None and mode=="depth_driven", uses hardcoded kinematic-based values.
-            device: Device to place alpha_map tensor on. Defaults to VAE device.
-
-        Notes:
-            - Alpha values typically range from 0.85 (proximal/root) to 1.15 (distal/wrist)
-            - Defines a per-joint monotone time-warp of the shared sigma grid:
-              sigma_j(k) = sigma(k) ** (1/alpha_j). alpha<1 => faster descent (root),
-              alpha>1 => slower (distal). Endpoints {0,1} are preserved, so every
-              joint still denoises fully; only the rate differs. Integrated as a
-              consistent per-token Euler step (label == true sigma, per-token dt),
-              which keeps KAFS within Diffusion Forcing's valid per-token sampling
-              family rather than biasing the velocity field (cf. naive t*alpha).
-            - Only applicable when self.config.expand_timesteps is True
-        """
-        if device is None:
-            device = self.vae.device
-
-        if mode == "none":
-            self._kafs_alpha_map = None
-            self._kafs_mode = "none"
-            print_log("KAFS: Disabled (standard baseline)")
-
-        elif mode == "depth_driven":
-            # Canonical KAFS: gamma_j = 1/alpha_j warps the shared sigma grid as
-            # sigma_j(k) = sigma(k) ** gamma_j. Root/pelvis and spine stay on the
-            # baseline schedule (alpha=1.0, gamma=1) so the low-frequency global
-            # trajectory is integrated exactly as the baseline; distal joints get
-            # alpha<1 (gamma>1) to add low-noise refinement for their high-frequency
-            # dynamics. Validated on the overfit model: reconstruction stays on par
-            # with the baseline (MPJPE -0.7%). Structure (by kinematic depth):
-            # [trans, pelvis, L_hip, R_hip, spine1, L_knee, R_knee, spine2,
-            #  L_ankle, R_ankle, spine3, L_foot, R_foot, neck,
-            #  L_collar, R_collar, head, L_shoulder, R_shoulder, L_elbow, R_elbow, L_wrist, R_wrist]
+    @staticmethod
+    def _kafs_coefficients(mode, device, alpha_vals=None):
+        if mode in ("none", "uniform"):
+            return None  # Exactly the same scheduler labels and Euler updates.
+        if mode == "depth_driven":
+            # Published manual bands retained for existing checkpoints.
             alpha_vals = torch.tensor([
                 1.000,         # Translation (global trajectory) -> baseline schedule
                 1.000,         # Pelvis (root) -> baseline schedule
@@ -232,46 +233,28 @@ class PrismARPipeline(DiffusionPipeline):
                 0.900, 0.900,  # L_Shoulder, R_Shoulder
                 0.875, 0.875,  # L_Elbow, R_Elbow
                 0.850, 0.850,  # L_Wrist, R_Wrist (deepest -> most low-noise refinement)
-            ], dtype=self.vae.dtype, device=device)
+            ], dtype=torch.float32, device=device)
 
-            self._kafs_alpha_map = alpha_vals.view(1, 1, 1, -1)  # [1, 1, 1, 23]
-            self._kafs_mode = "depth_driven"
-            print_log(f"KAFS: Depth-driven mode enabled. Alpha range: [{alpha_vals.min():.2f}, {alpha_vals.max():.2f}]")
-
-        elif mode == "uniform":
-            # All joints get the same alpha (should give similar results to baseline)
-            uniform_alpha = 1.0
-            alpha_vals = torch.full((23,), uniform_alpha, dtype=self.vae.dtype, device=device)
-            self._kafs_alpha_map = alpha_vals.view(1, 1, 1, -1)
-            self._kafs_mode = "uniform"
-            print_log(f"KAFS: Uniform mode enabled. All alphas = {uniform_alpha}")
-
+        elif mode == "tree_depth":
+            from motius.models.prism.network.motion_rope import SMPL_22_PARENTS
+            depth = [0]  # translation
+            for parent in SMPL_22_PARENTS:
+                depth.append(0 if parent < 0 else depth[parent + 1] + 1)
+            alpha_vals = 1 - 0.15 * torch.tensor(depth, device=device).float() / max(depth)
         elif mode == "random":
-            # Random alphas in [0.85, 1.15] for ablation control
-            torch.manual_seed(42)  # Reproducible randomness
-            alpha_vals = torch.rand(23, dtype=self.vae.dtype, device=device) * 0.30 + 0.85
-            self._kafs_alpha_map = alpha_vals.view(1, 1, 1, -1)
-            self._kafs_mode = "random"
-            print_log(f"KAFS: Random mode enabled. Alpha range: [{alpha_vals.min():.2f}, {alpha_vals.max():.2f}]")
-
-        elif mode == "custom":
-            if alpha_vals is None:
-                raise ValueError("alpha_vals must be provided when mode='custom'")
-            if isinstance(alpha_vals, list):
-                alpha_vals = torch.tensor(alpha_vals, dtype=self.vae.dtype, device=device)
-            elif not isinstance(alpha_vals, torch.Tensor):
-                raise TypeError("alpha_vals must be a torch.Tensor or list")
-
-            alpha_vals = alpha_vals.to(dtype=self.vae.dtype, device=device)
-            if alpha_vals.shape[-1] != 23:
-                raise ValueError(f"alpha_vals must have shape [..., 23] for 23 joints, got {alpha_vals.shape}")
-
-            self._kafs_alpha_map = alpha_vals.view(1, 1, 1, -1)
-            self._kafs_mode = "custom"
-            print_log(f"KAFS: Custom mode enabled. Alpha range: [{alpha_vals.min():.2f}, {alpha_vals.max():.2f}]")
-
+            generator = torch.Generator(device=device).manual_seed(42)
+            alpha_vals = torch.rand(23, generator=generator, device=device,
+                                    dtype=torch.float32) * 0.30 + 0.85
+        elif mode == "custom" and alpha_vals is not None:
+            alpha_vals = torch.as_tensor(alpha_vals, dtype=torch.float32, device=device)
+            if (alpha_vals.numel() != 23 or alpha_vals.shape[-1] != 23
+                    or not torch.isfinite(alpha_vals).all() or (alpha_vals <= 0).any()):
+                raise ValueError("KAFS requires 23 finite positive coefficients")
+            if torch.all(alpha_vals == 1):
+                return None
         else:
-            raise ValueError(f"Unknown KAFS mode: {mode}. Choose from: none, depth_driven, uniform, random, custom")
+            raise ValueError(f"Invalid KAFS mode or missing coefficients: {mode}")
+        return alpha_vals.reshape(1, 1, 1, 23)
 
 
     @staticmethod
@@ -413,6 +396,8 @@ class PrismARPipeline(DiffusionPipeline):
         guidance_scale: float = 2.0,
         max_sequence_length: int = 256,
         attention_kwargs: Optional[Dict[str, Any]] = None,
+        generator: Optional[torch.Generator] = None,
+        kafs_mode: Optional[str] = None,
     ) -> torch.Tensor:
         """Generate a single motion segment.
 
@@ -480,8 +465,12 @@ class PrismARPipeline(DiffusionPipeline):
         # each joint follows its own monotone schedule sigma_j(k)=sigma(k)**gamma_j
         # (label == true noise level, integrated with its own dt). See set_kafs_alpha.
         kafs_gamma = None
-        if self._kafs_alpha_map is not None:
-            kafs_gamma = (1.0 / self._kafs_alpha_map).to(device=device)
+        alpha_map = (self._kafs_alpha_map if kafs_mode is None else
+                     self._kafs_coefficients(kafs_mode, device))
+        if alpha_map is not None:
+            if not self.config.expand_timesteps:
+                raise ValueError("KAFS requires per-token timestep conditioning")
+            kafs_gamma = alpha_map.to(device=device, dtype=torch.float32).reciprocal()
         kafs_sigmas = self.scheduler.sigmas.to(device=device, dtype=torch.float32)
         kafs_num_train_ts = float(self.scheduler.config.num_train_timesteps)
 
@@ -495,6 +484,7 @@ class PrismARPipeline(DiffusionPipeline):
             dtype=transformer_dtype,
             device=device,
             first_frame_latents=first_frame_latents,
+            generator=generator,
         )
 
         # Create motion padding mask (for attention masking of padded positions).
@@ -620,6 +610,8 @@ class PrismARPipeline(DiffusionPipeline):
         align_generation_frames: bool = True,
         fixed_generation_canvas: bool = False,
         return_motion_vec: bool = False,
+        seed: Optional[int] = None,
+        kafs_mode: Optional[str] = None,
     ) -> Dict:
         """Generate long motion autoregressively from multiple prompts.
 
@@ -676,6 +668,10 @@ class PrismARPipeline(DiffusionPipeline):
         Returns:
             smplx_dict: Dictionary containing SMPL-X parameters for the full motion.
         """
+        generator = None
+        if seed is not None:
+            device = next(self.transformer.parameters()).device
+            generator = torch.Generator(device=device).manual_seed(int(seed))
         # Convert single prompt to list
         if isinstance(prompts, str):
             prompts = [prompts]
@@ -766,6 +762,7 @@ class PrismARPipeline(DiffusionPipeline):
         valid_chunk_frames = []
         generation_chunk_segment_indices = []
         has_external_prefix = first_frame_motion is not None
+        protected_frames = first_frame_motion.shape[1] if has_external_prefix else 0
 
         # Generate each segment
         with self.progress_bar(total=num_segments) as progress_bar:
@@ -818,6 +815,7 @@ class PrismARPipeline(DiffusionPipeline):
                             num_inference_steps=num_inference_steps,
                             guidance_scale=guidance_scale,
                             max_sequence_length=max_sequence_length,
+                            generator=generator, kafs_mode=kafs_mode,
                             attention_kwargs=attention_kwargs,
                         )
                         raw_len = int(motion_vec.shape[1])
@@ -868,6 +866,7 @@ class PrismARPipeline(DiffusionPipeline):
                     num_inference_steps=num_inference_steps,
                     guidance_scale=guidance_scale,
                     max_sequence_length=max_sequence_length,
+                    generator=generator, kafs_mode=kafs_mode,
                     attention_kwargs=attention_kwargs,
                 )
                 raw_decoded_segment_lengths.append(int(motion_vec.shape[1]))
@@ -914,46 +913,8 @@ class PrismARPipeline(DiffusionPipeline):
         full_motion = torch.cat(all_motion_segments, dim=1)
         # Apply segment boundary blending if requested
         if use_blend and len(all_motion_segments) > 1:
-            print_log("Applying segment boundary blending...")
-            # Convert torch to numpy for blending
-            motion_np = full_motion.squeeze(0).cpu().numpy()  # (T, J, C)
-            motion_flat = motion_np.reshape(motion_np.shape[0], -1)  # (T, J*C)
-
-            # Compute boundary positions (accounting for overlaps)
-            boundaries = []
-            current_pos = all_motion_segments[0].shape[1]
-            for seg_idx in range(1, len(all_motion_segments)):
-                seg_len = all_motion_segments[seg_idx].shape[1]
-                # Boundary is where overlapping region ends
-                boundaries.append(current_pos)
-                current_pos += seg_len
-
-            # Apply Gaussian blending around each boundary (±5 frames)
-            blend_width = 5
-            for boundary in boundaries:
-                if boundary - blend_width < 0 or boundary + blend_width >= len(motion_flat):
-                    continue
-
-                # Create Gaussian blend kernel
-                t = np.linspace(-2, 2, 2 * blend_width)
-                kernel = np.exp(-0.5 * t**2)
-                kernel = kernel / kernel.sum()  # Normalize
-
-                # Apply smoothing in the blend region
-                region_start = boundary - blend_width
-                region_end = boundary + blend_width
-                region = motion_flat[region_start:region_end]
-
-                # Smooth each dimension
-                for dim in range(region.shape[1]):
-                    region[:, dim] = np.convolve(region[:, dim], kernel, mode='same')
-
-                motion_flat[region_start:region_end] = region
-
-            # Convert back to torch
-            motion_blended = motion_flat.reshape(motion_np.shape)
-            full_motion = torch.from_numpy(motion_blended).unsqueeze(0).to(full_motion.device).to(full_motion.dtype)
-            print_log(f"Blending applied at {len(boundaries)} segment boundaries")
+            boundaries = np.cumsum([part.shape[1] for part in all_motion_segments[:-1]])
+            full_motion = _blend_boundaries(full_motion, boundaries, protected_frames)
 
         print_log(f"Total motion frames: {full_motion.shape[1]}")
 

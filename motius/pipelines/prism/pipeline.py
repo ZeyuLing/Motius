@@ -85,11 +85,9 @@ class PRISMPipeline(BasePipeline):
         seed: Optional[int] = None,
         **kwargs,
     ) -> dict:
-        if seed is not None:
-            torch.manual_seed(int(seed))
-        if kafs_mode is not None:
-            self.backend.set_kafs_alpha(kafs_mode)
         result = self.backend(
+            seed=seed,
+            kafs_mode=kafs_mode,
             prompts=list(prompts) if not isinstance(prompts, str) else prompts,
             negative_prompt=negative_prompt,
             first_frame_motion_path=prefix_motion_path,

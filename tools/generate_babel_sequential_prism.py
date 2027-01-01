@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ar-condition-frames", type=int, default=9)
     parser.add_argument(
         "--kafs-mode",
-        choices=("none", "depth_driven", "uniform", "random"),
+        choices=("none", "depth_driven", "tree_depth", "uniform", "random"),
         default=None,
         help="Override the artifact's default KAFS mode.",
     )
