@@ -26,7 +26,10 @@ work_dir = os.environ.get("MOTIUS_WORK_DIR", "outputs/training/prism")
 model = dict(
     type="PRISMBundle",
     checkpoint_path=pretrained,
-    transformer_dtype="bf16",
+    # Master weights must retain small fine-tuning updates under bf16 autocast.
+    transformer_dtype="fp32",
+    kt_basis="smpl22_v1",
+    default_kafs_mode="none",
     text_dtype="bf16",
     training=True,
     latent_sample_method="mode",
@@ -37,7 +40,7 @@ trainer = dict(
     condition_num_frames=[1, 5, 9],
     frame_condition_rate=0.1,
     prompt_drop_rate=0.1,
-    max_text_length=128,
+    max_text_length=256,
     translation_loss_weight=0.5,
     null_embedding_path=null_embedding,
 )
@@ -55,14 +58,20 @@ train_dataloader = dict(
         manifest=manifest,
         motion_dim=138,
         max_frames=360,
-        max_text_length=128,
+        max_text_length=256,
         training=True,
         pad_mode="replicate",
     ),
 )
 val_dataloader = None
 
-optimizer = dict(type="AdamW", lr=1.0e-4, betas=[0.9, 0.99], weight_decay=0.0)
+# Warm-start from model weights only. Old AdamW optimizer state is incompatible.
+optimizer = dict(
+    muon=dict(type="motius.optimizers.v2m_muon.MatrixMuon",
+              params=["muon_matrices"], lr=1.0e-5, weight_decay=0.0),
+    adamw=dict(type="AdamW", params=["adamw_auxiliary"], lr=1.0e-5,
+               betas=[0.9, 0.99], weight_decay=0.0),
+)
 lr_scheduler = None
 
 accelerator = dict(

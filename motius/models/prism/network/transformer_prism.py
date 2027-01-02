@@ -152,6 +152,7 @@ class PrismTransformerMotionModel(WanTransformer3DModel):
         num_spectral_modes: int = 4,
         spectral_scale: Optional[float] = None,
         use_fp32_upcast_attention: bool = True,
+        kt_positions: Optional[Tuple[float, ...]] = None,
     ) -> None:
         # Skip WanTransformer3DModel.__init__ and call ModelMixin.__init__ directly
         # to avoid initializing 3D-specific components
@@ -172,7 +173,11 @@ class PrismTransformerMotionModel(WanTransformer3DModel):
             joint_pos_mode=joint_pos_mode,
             num_spectral_modes=num_spectral_modes,
             spectral_scale=spectral_scale,
+            kt_positions=kt_positions,
         )
+        if self.rope.kt_positions is not None:
+            # Also pin the effective table on first export of legacy weights.
+            self.register_to_config(kt_positions=list(self.rope.kt_positions))
         # Conv2d patchifies motion: [B, C, T, J] -> [B, inner_dim, T//p_t, J//p_j]
         self.patch_embedding = nn.Conv2d(
             in_channels, inner_dim, kernel_size=patch_size, stride=patch_size

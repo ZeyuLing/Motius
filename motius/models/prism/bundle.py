@@ -72,6 +72,7 @@ class PRISMBundle(ModelBundle):
         training: bool = False,
         latent_sample_method: str = "mode",
         load_model: bool = True,
+        kt_basis: Optional[str] = None,
     ):
         super().__init__()
         self.model_name = str(model_name)
@@ -81,6 +82,9 @@ class PRISMBundle(ModelBundle):
         self.text_dtype = _dtype(text_dtype)
         self.default_kafs_mode = default_kafs_mode
         self.training_enabled = bool(training)
+        if kt_basis not in (None, "smpl22_v1"):
+            raise ValueError(f"Unknown PRISM KT basis: {kt_basis!r}")
+        self.kt_basis = kt_basis
         self.latent_sample_method = str(latent_sample_method).lower()
         if self.latent_sample_method not in {"mode", "sample"}:
             raise ValueError("latent_sample_method must be 'mode' or 'sample'")
@@ -88,6 +92,27 @@ class PRISMBundle(ModelBundle):
         self.artifact_config: dict = {}
         if load_model:
             self.load_model()
+
+    def _optimizer_view(self, matrix: bool) -> torch.nn.ParameterList:
+        # Temporary views for AccelerateRunner's named optimizer API. Only
+        # transformer owns these tensors in the bundle state dict.
+        params = []
+        for name, param in self.transformer.named_parameters():
+            is_matrix = (name.startswith("blocks.") and name.endswith(".weight")
+                         and param.ndim == 2)
+            if param.requires_grad and is_matrix == matrix:
+                params.append(param)
+        if not params:
+            raise ValueError("Unexpected PRISM transformer parameter layout")
+        return torch.nn.ParameterList(params)
+
+    @property
+    def muon_matrices(self):
+        return self._optimizer_view(True)
+
+    @property
+    def adamw_auxiliary(self):
+        return self._optimizer_view(False)
 
     def _configure_training_modules(self) -> None:
         if not self.training_enabled:
@@ -153,9 +178,14 @@ class PRISMBundle(ModelBundle):
             raise RuntimeError(
                 "PRISM was requested on CUDA, but torch.cuda.is_available() is false"
             )
+        overrides = {}
+        if self.kt_basis == "smpl22_v1" and config.get("joint_pos_mode") == "spectral_unified":
+            from .network.motion_rope import KT_SMPL22_V1
+            overrides["kt_positions"] = KT_SMPL22_V1
         transformer = PrismTransformerMotionModel.from_pretrained(
             root / components.get("transformer", "transformer"),
             torch_dtype=self.transformer_dtype,
+            **overrides,
         ).to(device)
         vae = AutoencoderKLPrism2DTK.from_pretrained(
             root / components.get("vae", "vae"),
@@ -209,6 +239,8 @@ class PRISMBundle(ModelBundle):
         if stats_source.resolve() != (output / "motion_stats.json").resolve():
             shutil.copy2(stats_source, output / "motion_stats.json")
         config = dict(self.artifact_config)
+        if self.default_kafs_mode is not None:
+            config["default_kafs_mode"] = self.default_kafs_mode
         config.update(
             artifact_format="motius-prism-v1",
             stats_file="motion_stats.json",

@@ -64,41 +64,44 @@ def _manual_attention_bhsd(
 ) -> torch.Tensor:
     """Attention for tensors shaped ``[B, H, S, D]`` without SDPA."""
 
-    original_dtype = query.dtype
-    query_fp32 = query.float()
-    key_fp32 = key.float()
-    value_fp32 = value.float()
+    # A surrounding autocast context can downcast matmul even with FP32
+    # operands. Keep both QK and AV in FP32 throughout the manual path.
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        original_dtype = query.dtype
+        query_fp32 = query.float()
+        key_fp32 = key.float()
+        value_fp32 = value.float()
 
-    query_len = query_fp32.shape[-2]
-    dim = query_fp32.shape[-1]
-    scale = 1.0 / math.sqrt(dim)
-    key_t = key_fp32.transpose(-2, -1)
-    chunk = int(os.environ.get("PRISM_MANUAL_ATTN_CHUNK", "128"))
-    chunk = max(1, chunk)
+        query_len = query_fp32.shape[-2]
+        dim = query_fp32.shape[-1]
+        scale = 1.0 / math.sqrt(dim)
+        key_t = key_fp32.transpose(-2, -1)
+        chunk = int(os.environ.get("PRISM_MANUAL_ATTN_CHUNK", "128"))
+        chunk = max(1, chunk)
 
-    outputs = []
-    for start in range(0, query_len, chunk):
-        end = min(start + chunk, query_len)
-        scores = torch.matmul(query_fp32[:, :, start:end, :], key_t) * scale
-        mask = _normalise_attention_mask(
-            attention_mask,
-            query_len=query_len,
-            start=start,
-            end=end,
-            dtype=scores.dtype,
-            device=scores.device,
-        )
-        if mask is not None:
-            scores = scores + mask
-        max_scores = scores.amax(dim=-1, keepdim=True)
-        scores = scores - torch.where(
-            torch.isfinite(max_scores),
-            max_scores,
-            torch.zeros_like(max_scores),
-        )
-        probs = torch.softmax(scores, dim=-1)
-        probs = torch.nan_to_num(probs, nan=0.0)
-        outputs.append(torch.matmul(probs, value_fp32))
+        outputs = []
+        for start in range(0, query_len, chunk):
+            end = min(start + chunk, query_len)
+            scores = torch.matmul(query_fp32[:, :, start:end, :], key_t) * scale
+            mask = _normalise_attention_mask(
+                attention_mask,
+                query_len=query_len,
+                start=start,
+                end=end,
+                dtype=scores.dtype,
+                device=scores.device,
+            )
+            if mask is not None:
+                scores = scores + mask
+            max_scores = scores.amax(dim=-1, keepdim=True)
+            scores = scores - torch.where(
+                torch.isfinite(max_scores),
+                max_scores,
+                torch.zeros_like(max_scores),
+            )
+            probs = torch.softmax(scores, dim=-1)
+            probs = torch.nan_to_num(probs, nan=0.0)
+            outputs.append(torch.matmul(probs, value_fp32))
 
     return torch.cat(outputs, dim=-2).to(original_dtype)
 

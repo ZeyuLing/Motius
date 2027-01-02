@@ -7,6 +7,12 @@ from typing import Any, Dict, List, Optional, Union
 import torch
 import torch.nn.functional as F
 
+from motius.models.prism.temporal import (
+    aligned_prefix_frames,
+    covered_latents,
+    encode_vae_batch,
+    latent_stats,
+)
 from motius.registry import TRAINERS
 from motius.trainers.base_trainer import BaseTrainer
 
@@ -61,13 +67,14 @@ class PrismTrainer(BaseTrainer):
         components = config.get("components", {})
         self.scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(root / components.get("scheduler", "scheduler"))
         self.scheduler.set_timesteps(self.scheduler.config.num_train_timesteps)
-        self.processor = PRISMMotionProcessor(root / config.get("stats_file", "motion_stats.json"))
         vae = self.bundle.vae
-        parameter = next(vae.parameters())
-        self.register_buffer("latents_mean", torch.tensor(vae.config.latents_mean, dtype=parameter.dtype,
-            device=parameter.device).view(1, vae.config.z_dim, 1, 1), persistent=False)
-        self.register_buffer("latents_std", torch.tensor(vae.config.latents_std, dtype=parameter.dtype,
-            device=parameter.device).view(1, vae.config.z_dim, 1, 1), persistent=False)
+        device = next(vae.parameters()).device
+        self.processor = PRISMMotionProcessor(
+            root / config.get("stats_file", "motion_stats.json")
+        ).to(device=device, dtype=torch.float32)
+        mean, std = latent_stats(vae, device)
+        self.register_buffer("latents_mean", mean, persistent=False)
+        self.register_buffer("latents_std", std, persistent=False)
         self.tokenizer = None
 
     def _load_null_t5_embedding(self):
@@ -121,17 +128,10 @@ class PrismTrainer(BaseTrainer):
         captions = batch.get('caption')
         num_frames = batch.get('num_frames')
 
-        # ---- VAE encoding + data prep (fp32, no autocast) ----
-        latents = self.encode_motion(motion)
-        batch_size, _, latent_frames, latent_joints = latents.shape
-
-        padding_mask = self.create_padding_mask(
-            num_frames=num_frames,
-            batch_size=batch_size,
-            latent_frames=latent_frames,
-            latent_joints=latent_joints,
-            device=latents.device,
-        )
+        # Encode and mask with the same causal lengths used for calibration.
+        latents, padding_mask = self.encode_motion_batch(motion, num_frames)
+        batch_size = latents.shape[0]
+        padding_mask = padding_mask.float()
 
         # Use pre-extracted T5 features if available, otherwise encode online
         if 't5_text_embeds' in batch:
@@ -149,8 +149,8 @@ class PrismTrainer(BaseTrainer):
                         device=latents.device, dtype=transformer_dtype
                     )
                     null_mask = self._null_text_mask.to(device=latents.device)
-                    text_states[drop_mask] = null_emb
-                    text_mask[drop_mask] = null_mask
+                    text_states = torch.where(drop_mask[:, None, None], null_emb, text_states)
+                    text_mask = torch.where(drop_mask[:, None], null_mask, text_mask)
         else:
             text_states, text_mask = self.encode_prompt_with_mask(
                 captions,
@@ -158,6 +158,9 @@ class PrismTrainer(BaseTrainer):
                 prompt_drop_rate=self.prompt_drop_rate,
                 dtype=next(self.bundle.transformer.parameters()).dtype,
             )
+        # UMT5 can return nonzero hidden states at padding positions.
+        # Match inference for online, cached and empty prompt embeddings.
+        text_states = text_states.masked_fill(~text_mask.bool().unsqueeze(-1), 0)
         condition_frame_mask_vae = self.create_condition_mask(
             latents,
             frame_condition_rate=self.frame_condition_rate,
@@ -173,6 +176,22 @@ class PrismTrainer(BaseTrainer):
         )
         scheduler_timesteps = self.scheduler.timesteps.to(device=latents.device)
         timesteps = scheduler_timesteps[step_indices]
+
+        valid_targets = padding_mask.bool() & condition_frame_mask_vae[:, 0]
+        stats = latents.detach().float()
+        weights = valid_targets[:, None].float()
+        count = weights.sum().clamp_min(1)
+        channel_mean = (stats * weights).sum((0, 2, 3)) / count
+        centered = stats - channel_mean[None, :, None, None]
+        channel_var = (centered.square() * weights).sum((0, 2, 3)) / count
+        channel_std = channel_var.sqrt()
+        self._last_latent_norm_stats = {
+            "latent_norm_mean": channel_mean.mean(),
+            "latent_norm_std": (channel_var.mean() + channel_mean.var(unbiased=False)).sqrt(),
+            "latent_norm_channel_mean_abs_max": channel_mean.abs().max(),
+            "latent_norm_channel_std_min": channel_std.min(),
+            "latent_norm_channel_std_max": channel_std.max(),
+        }
 
         noisy_latents, targets = self.add_flow_noise(latents, timesteps)
         noisy_latents = torch.where(condition_frame_mask_vae, noisy_latents, latents)
@@ -272,6 +291,8 @@ class PrismTrainer(BaseTrainer):
                 key: value.detach() if isinstance(value, torch.Tensor) else value
                 for key, value in latent_stats.items()
             })
+        if hasattr(self, "auxiliary_loss"):
+            self.auxiliary_loss(output, latents, noisy_latents, model_pred, full_mask, num_frames)
         return output
 
     def val_step(self, batch: Dict[str, Any]) -> Dict[str, Any]:
@@ -288,40 +309,18 @@ class PrismTrainer(BaseTrainer):
 
 
     @torch.no_grad()
-    def encode_motion(self, motion: torch.Tensor) -> torch.Tensor:
-        """Normalize a 138D motion and encode it with the frozen fp32 VAE."""
-        from motius.models.prism.gaussian_distribution import (
-            DiagonalGaussianDistributionNd,
+    def encode_motion_batch(self, motion: torch.Tensor, num_frames=None):
+        """Share exactly one VAE path between training and statistics collection."""
+        self.bundle.load_model()
+        return encode_vae_batch(
+            self.bundle.vae, self.processor, motion, num_frames,
+            stats=(self.latents_mean, self.latents_std),
+            method=self.bundle.latent_sample_method,
         )
 
-        self.bundle.load_model()
-        motion = motion.float()
-        if motion.ndim == 2:
-            motion = motion.unsqueeze(0)
-        motion = self.processor.normalize(motion)
-        motion = motion.reshape(*motion.shape[:2], 23, 6)
-        with torch.autocast(motion.device.type, enabled=False):
-            parameters = self.bundle.encode_motion_parameters(motion.float())
-        posterior = DiagonalGaussianDistributionNd(parameters)
-        latents = (
-            posterior.sample()
-            if self.bundle.latent_sample_method == "sample"
-            else posterior.mode()
-        )
-        latents = (
-            latents - self.latents_mean.to(latents)
-        ) / self.latents_std.to(latents)
-        stats = latents.detach().float()
-        channel_mean = stats.mean(dim=(0, 2, 3))
-        channel_std = stats.std(dim=(0, 2, 3), unbiased=False)
-        self._last_latent_norm_stats = {
-            "latent_norm_mean": stats.mean(),
-            "latent_norm_std": stats.std(unbiased=False),
-            "latent_norm_channel_mean_abs_max": channel_mean.abs().max(),
-            "latent_norm_channel_std_min": channel_std.min(),
-            "latent_norm_channel_std_max": channel_std.max(),
-        }
-        return latents
+    @torch.no_grad()
+    def encode_motion(self, motion: torch.Tensor, num_frames=None) -> torch.Tensor:
+        return self.encode_motion_batch(motion, num_frames)[0]
 
     @torch.no_grad()
     def encode_prompt_with_mask(
@@ -367,9 +366,9 @@ class PrismTrainer(BaseTrainer):
     ) -> torch.Tensor:
         if num_frames is None:
             return torch.ones(batch_size, latent_frames, latent_joints, device=device)
-        lengths = torch.as_tensor(num_frames, device=device).long()
+        lengths = torch.as_tensor(num_frames, device=device).long().reshape(-1)
         scale = int(self.bundle.vae.config.scale_factor_temporal)
-        lengths = ((lengths + scale - 1) // scale).clamp(0, latent_frames)
+        lengths = covered_latents(lengths, scale).clamp(max=latent_frames)
         valid = torch.arange(latent_frames, device=device)[None] < lengths[:, None]
         return valid.unsqueeze(-1).expand(-1, -1, latent_joints).float()
 
@@ -394,20 +393,29 @@ class PrismTrainer(BaseTrainer):
             if isinstance(condition_num_frames, int)
             else list(condition_num_frames)
         )
-        selected = torch.tensor(candidates, device=device)[
-            torch.randint(len(candidates), (batch_size,), device=device)
-        ]
+        # A conditioned latent must depend only on observed frames. Round
+        # prefixes down to complete groups, unlike right-padded target clips.
         scale = int(self.bundle.vae.config.scale_factor_temporal)
-        selected = ((selected + scale - 1) // scale).clamp(0, latent_frames)
-        selected *= (torch.rand(batch_size, device=device) < frame_condition_rate)
+        if not candidates or any(n < 0 for n in candidates):
+            raise ValueError("PRISM requires nonnegative prefix lengths")
+        counts = [
+            1 + (aligned_prefix_frames(n, scale) - 1) // scale if n else 0
+            for n in candidates
+        ]
+        selected = torch.tensor(counts, device=device)[
+            torch.randint(len(counts), (batch_size,), device=device)
+        ]
+        selected *= torch.rand(batch_size, device=device) < frame_condition_rate
+        # For short clips leave at least one valid target, even when a long
+        # prefix was sampled. Padding never becomes conditioning context.
+        if num_frames is None:
+            selected = selected.clamp(max=latent_frames - 1)
+        else:
+            valid = torch.as_tensor(num_frames, device=device).long().reshape(-1)
+            valid = covered_latents(valid, scale).clamp(max=latent_frames)
+            selected = selected.minimum((valid - 1).clamp_min(0))
         frames = torch.arange(latent_frames, device=device)[None]
-        condition = frames < selected[:, None]
-        mask = (~condition).unsqueeze(1).unsqueeze(-1).expand_as(mask).clone()
-        if num_frames is not None:
-            valid = torch.as_tensor(num_frames, device=device).long()
-            valid = ((valid + scale - 1) // scale).clamp(0, latent_frames)
-            padded = frames >= valid[:, None]
-            mask |= padded.unsqueeze(1).unsqueeze(-1).expand_as(mask)
+        mask = (frames >= selected[:, None])[:, None, :, None].expand_as(mask)
         return mask
 
     @staticmethod
